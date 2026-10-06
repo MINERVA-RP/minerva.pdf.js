@@ -53,6 +53,8 @@ import {
   RenderTask,
 } from "../../src/display/api.js";
 import { AutoPrintRegExp } from "../../web/ui_utils.js";
+// [minerva]
+import { getPlatformApiDefaults } from "../../src/display/api_utils.js";
 import { GlobalImageCache } from "../../src/core/image_utils.js";
 import { GlobalWorkerOptions } from "../../src/display/worker_options.js";
 import { Metadata } from "../../src/display/metadata.js";
@@ -1296,6 +1298,43 @@ describe("api", function () {
 
       expect(pageA).toBeInstanceOf(PDFPageProxy);
       expect(pageA).toBe(pageB);
+    });
+
+    // [minerva] Once destroyed, `getPage` rejects instead of throwing (after
+    // destruction finished, `messageHandler` is null and the call threw a
+    // TypeError synchronously).
+    it("rejects, rather than throws, getting a page after destroy", async function () {
+      const loadingTask = getDocument(basicApiGetDocumentParams);
+      const pdfDoc = await loadingTask.promise;
+      await pdfDoc.getPage(1);
+
+      async function getPageError(pageNumber) {
+        let promise = null;
+        expect(() => {
+          promise = pdfDoc.getPage(pageNumber);
+        }).not.toThrow();
+        expect(promise).toBeInstanceOf(Promise);
+        try {
+          await promise;
+        } catch (reason) {
+          return reason;
+        }
+        return null;
+      }
+
+      // While destruction is in progress...
+      const destroyed = loadingTask.destroy();
+      let reason = await getPageError(2);
+      expect(reason).toBeInstanceOf(Error);
+      expect(reason.message).toEqual("Transport destroyed");
+
+      // ... and after it has finished, including a page that was loaded.
+      await destroyed;
+      for (const pageNumber of [1, 3]) {
+        reason = await getPageError(pageNumber);
+        expect(reason).toBeInstanceOf(Error);
+        expect(reason.message).toEqual("Transport destroyed");
+      }
     });
 
     it("gets page index", async function () {
@@ -7400,5 +7439,72 @@ small scripts as well as for`);
         await loadingTask.destroy();
       });
     });
+  });
+});
+
+// [minerva] Local spec: the platform-dependent `getDocument` defaults.
+describe("getPlatformApiDefaults", function () {
+  const ANDROID_WEBVIEW =
+    "Mozilla/5.0 (Linux; Android 14; Pixel 8 Build/AP2A.240805.005; wv) " +
+    "AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 " +
+    "Chrome/127.0.6533.103 Mobile Safari/537.36";
+  const ANDROID_CHROME =
+    "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 " +
+    "(KHTML, like Gecko) Chrome/127.0.0.0 Mobile Safari/537.36";
+  const ANDROID_FIREFOX =
+    "Mozilla/5.0 (Android 14; Mobile; rv:128.0) Gecko/128.0 Firefox/128.0";
+  const WEBVIEW2 =
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
+    "(KHTML, like Gecko) Chrome/127.0.0.0 Safari/537.36 Edg/127.0.0.0";
+  const MACOS_WKWEBVIEW =
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 " +
+    "(KHTML, like Gecko)";
+  const IOS_WKWEBVIEW =
+    "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) " +
+    "AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148";
+  const WEBKITGTK =
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/605.1.15 " +
+    "(KHTML, like Gecko) Version/17.0 Safari/605.1.15";
+  const FIREFOX =
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:128.0) Gecko/20100101 " +
+    "Firefox/128.0";
+
+  it("disables `ImageDecoder` on Chromium engines, WebViews included", function () {
+    for (const [userAgent, hasChromeGlobal, expected] of [
+      // Android System WebView generally doesn't define `globalThis.chrome`.
+      [ANDROID_WEBVIEW, false, false],
+      [ANDROID_CHROME, true, false],
+      [WEBVIEW2, true, false],
+      [WEBVIEW2, false, false],
+      [ANDROID_FIREFOX, false, true],
+      [FIREFOX, false, true],
+      [MACOS_WKWEBVIEW, false, true],
+      [IOS_WKWEBVIEW, false, true],
+      [WEBKITGTK, false, true],
+    ]) {
+      expect(
+        getPlatformApiDefaults(userAgent, hasChromeGlobal)
+          .isImageDecoderSupported
+      )
+        .withContext(userAgent)
+        .toEqual(expected);
+    }
+  });
+
+  it("disables system fonts on Android", function () {
+    for (const [userAgent, expected] of [
+      [ANDROID_WEBVIEW, false],
+      [ANDROID_CHROME, false],
+      [ANDROID_FIREFOX, false],
+      [WEBVIEW2, true],
+      [FIREFOX, true],
+      [MACOS_WKWEBVIEW, true],
+      [IOS_WKWEBVIEW, true],
+      [WEBKITGTK, true],
+    ]) {
+      expect(getPlatformApiDefaults(userAgent).useSystemFonts)
+        .withContext(userAgent)
+        .toEqual(expected);
+    }
   });
 });

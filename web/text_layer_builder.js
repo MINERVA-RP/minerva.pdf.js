@@ -22,7 +22,14 @@
 // eslint-disable-next-line max-len
 /** @typedef {import("./text_accessibility.js").TextAccessibilityManager} TextAccessibilityManager */
 
-import { normalizeUnicode, stopEvent, TextLayer } from "pdfjs-lib";
+// [minerva] `AbortException` is a local addition, used by `render()` when the
+// layer is cancelled while its finished render settles.
+import {
+  AbortException,
+  normalizeUnicode,
+  stopEvent,
+  TextLayer,
+} from "pdfjs-lib";
 import { removeNullCharacters } from "./ui_utils.js";
 
 /**
@@ -57,9 +64,15 @@ class TextLayerBuilder {
 
   #renderingDone = false;
 
+  #rotation = 0; // [minerva] The rotation of the last rendered `viewport`.
+
   #textLayer = null;
 
   static #textLayers = new Map();
+
+  // [minerva] The text layers that the (non-collapsed) selection intersects, as
+  // of the last "selectionchange"; see `isInUse()`.
+  static #selectedTextLayers = null;
 
   static #selectionChangeAbortController = null;
 
@@ -93,9 +106,20 @@ class TextLayerBuilder {
    */
   async render({ viewport, images, textContentParams = null }) {
     if (this.#renderingDone && this.#textLayer) {
+      // [minerva] The layer is hidden while `TextLayer.update()` lays it out
+      // again, so that the browser skips its spans when their `--scale-x`
+      // changes: the font it sets on its (attached) measuring canvas for each
+      // font change forces a style recalculation, which otherwise covers every
+      // span updated so far. But hiding it disables the highlighter, i.e.
+      // rewrites every find-highlighted span (and again in `show()`), and can
+      // collapse a text selection in it, so a layer that's in use stays
+      // visible, unless the rotation changes.
+      const rotationChanged = viewport.rotation !== this.#rotation;
+      this.#rotation = viewport.rotation;
       this.#textLayer.update({
         viewport,
-        onBefore: this.hide.bind(this),
+        onBefore:
+          rotationChanged || !this.isInUse() ? this.hide.bind(this) : null,
       });
       this.show();
       return;
@@ -113,12 +137,24 @@ class TextLayerBuilder {
       container: this.div,
       viewport,
     });
+    this.#rotation = viewport.rotation; // [minerva]
 
     const { textDivs, textContentItemsStr } = this.#textLayer;
     this.highlighter?.setTextMapping(textDivs, textContentItemsStr);
     this.accessibilityManager?.setTextMapping(textDivs);
 
+    const textLayer = this.#textLayer; // [minerva]
     await this.#textLayer.render();
+    if (this.#textLayer !== textLayer) {
+      // [minerva] Cancelled (or re-rendered) while the finished render was
+      // settling: `cancel()` can't reject an already-resolved promise. Going on
+      // would re-append this layer's div, leak it in the global selection
+      // listener's map and `enable()` the shared accessibility manager against
+      // the *new* render's text divs (a stale aria-owns index throws there, or
+      // its own `enable()` then throws "already enabled"). Abort, as a cancel
+      // during rendering does.
+      throw new AbortException("TextLayer task cancelled.");
+    }
     this.#renderingDone = true;
 
     const endOfContent = document.createElement("div");
@@ -147,6 +183,28 @@ class TextLayerBuilder {
       this.div.hidden = false;
       this.highlighter?.enable();
     }
+  }
+
+  /**
+   * [minerva] Whether the layer shows something that hiding it, even briefly,
+   * would lose or make flicker: (part of) the user's text selection, or find
+   * highlights. Reads no layout (the selection is tracked by the
+   * "selectionchange" listener), so it's cheap while the DOM is being updated.
+   * @returns {boolean}
+   */
+  isInUse() {
+    if (this.div.hidden || !this.#renderingDone) {
+      return false;
+    }
+    const { highlighter } = this;
+    if (
+      highlighter?.enabled &&
+      highlighter.matches.length > 0 &&
+      highlighter.findController?.highlightMatches
+    ) {
+      return true;
+    }
+    return !!TextLayerBuilder.#selectedTextLayers?.has(this.div);
   }
 
   /**
@@ -195,11 +253,12 @@ class TextLayerBuilder {
     );
 
     TextLayerBuilder.#textLayers.set(div, end);
-    TextLayerBuilder.#enableGlobalSelectionListener(abortSignal);
+    TextLayerBuilder.#enableGlobalSelectionListener(); // [minerva] No signal.
   }
 
   static #removeGlobalSelectionListener(textLayerDiv) {
     this.#textLayers.delete(textLayerDiv);
+    this.#selectedTextLayers?.delete(textLayerDiv); // [minerva]
 
     if (this.#textLayers.size === 0) {
       this.#selectionChangeAbortController?.abort();
@@ -207,26 +266,39 @@ class TextLayerBuilder {
     }
   }
 
-  static #enableGlobalSelectionListener(globalAbortSignal) {
+  static #enableGlobalSelectionListener() {
     if (this.#selectionChangeAbortController) {
       // document-level event listeners already installed
       return;
     }
     this.#selectionChangeAbortController = new AbortController();
-    const signal = globalAbortSignal
-      ? AbortSignal.any([
-          this.#selectionChangeAbortController.signal,
-          globalAbortSignal,
-        ])
-      : this.#selectionChangeAbortController.signal;
+    // [minerva] Not tied to the `abortSignal` of whichever text layer happened
+    // to install the listeners: they serve every text layer of every viewer on
+    // the page, so aborting that one viewer's signal removed them for all the
+    // others, while the non-null controller above stopped them ever being
+    // re-installed. They go when the last text layer is cancelled, which
+    // `PDFViewer.setDocument()` and `PDFViewer.destroy()` now do for all of a
+    // viewer's pages.
+    const { signal } = this.#selectionChangeAbortController;
 
+    // [minerva] This runs for *every* registered text layer (up to the page
+    // cache size per viewer) on every document pointerup, every keyup and every
+    // selectionchange outside it, so skip the no-op writes: re-appending a node
+    // that is already the last child still detaches and re-inserts it, and
+    // `classList.remove()` rewrites the class attribute even when the token is
+    // absent; both queue mutation records and invalidate style. (Clearing an
+    // already-empty inline style property is a no-op in CSSOM.)
     const reset = (end, textLayer) => {
       if (typeof PDFJSDev === "undefined" || !PDFJSDev.test("MOZCENTRAL")) {
-        textLayer.append(end);
+        if (end.parentNode !== textLayer || end.nextSibling) {
+          textLayer.append(end);
+        }
         end.style.width = "";
         end.style.height = "";
       }
-      textLayer.classList.remove("selecting");
+      if (textLayer.classList.contains("selecting")) {
+        textLayer.classList.remove("selecting");
+      }
     };
 
     let isPointerDown = false;
@@ -273,6 +345,7 @@ class TextLayerBuilder {
       () => {
         const selection = document.getSelection();
         if (selection.rangeCount === 0) {
+          this.#selectedTextLayers = null; // [minerva]
           this.#textLayers.forEach(reset);
           return;
         }
@@ -293,6 +366,12 @@ class TextLayerBuilder {
             }
           }
         }
+
+        // [minerva] See `isInUse()`. A collapsed selection (a caret, e.g. after
+        // a click) shows nothing.
+        this.#selectedTextLayers = selection.isCollapsed
+          ? null
+          : activeTextLayers;
 
         for (const [textLayerDiv, endDiv] of this.#textLayers) {
           if (activeTextLayers.has(textLayerDiv)) {
@@ -331,7 +410,12 @@ class TextLayerBuilder {
         if (anchor.nodeType === Node.TEXT_NODE) {
           anchor = anchor.parentNode;
         }
-        if (anchor.classList?.contains("highlight")) {
+        // [minerva] Unwrap every span nested in a text item (find highlights
+        // and any embedder decoration, all marked `appended`), not just
+        // `.highlight`: a selection ending inside one otherwise put
+        // .endOfContent *inside* the glyph span. Also stops a whole-item
+        // "highlight middle" div being unwrapped to the layer itself.
+        while (anchor.classList?.contains("appended")) {
           anchor = anchor.parentNode;
         }
         if (!modifyStart && range.endOffset === 0) {

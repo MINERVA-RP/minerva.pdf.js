@@ -44,9 +44,22 @@ class TextAccessibilityManager {
    * @returns {number}
    */
   static #compareElementPositions(e1, e2) {
-    const rect1 = e1.getBoundingClientRect();
-    const rect2 = e2.getBoundingClientRect();
+    // [minerva] The comparison itself is in #compareRects, so that sorting can
+    // read each element's rect once instead of twice per comparison.
+    return TextAccessibilityManager.#compareRects(
+      e1.getBoundingClientRect(),
+      e2.getBoundingClientRect()
+    );
+  }
 
+  /**
+   * [minerva] The body of #compareElementPositions, on already-read rects.
+   *
+   * @param {DOMRect} rect1
+   * @param {DOMRect} rect2
+   * @returns {number}
+   */
+  static #compareRects(rect1, rect2) {
     if (rect1.width === 0 && rect1.height === 0) {
       return +1;
     }
@@ -90,7 +103,11 @@ class TextAccessibilityManager {
 
     this.#enabled = true;
     this.#textChildren = this.#textChildren.slice();
-    this.#textChildren.sort(TextAccessibilityManager.#compareElementPositions);
+    // [minerva] Sorted on first use instead (#ensureSorted): the eager sort
+    // read two rects per comparison (~2·n·log2(n) forced-layout reads, tens of
+    // thousands on a dense page) on every text-layer render, even for pages
+    // without any annotation to place.
+    this.#sorted = false;
 
     if (this.#textNodes.size > 0) {
       // Some links have been made before this manager has been disabled, hence
@@ -104,7 +121,16 @@ class TextAccessibilityManager {
           this.#textNodes.delete(id);
           continue;
         }
-        this.#addIdToAriaOwns(id, textChildren[nodeIndex]);
+        this.#ensureSorted(); // [minerva]
+        // [minerva] The kept index can point past the end of the new text divs
+        // (upstream threw on `undefined.getAttribute` here, which also skipped
+        // the #waitingElements below); drop it, like a missing element.
+        const node = textChildren[nodeIndex];
+        if (!node) {
+          this.#textNodes.delete(id);
+          continue;
+        }
+        this.#addIdToAriaOwns(id, node);
       }
     }
 
@@ -148,9 +174,13 @@ class TextAccessibilityManager {
       return;
     }
 
+    this.#ensureSorted(); // [minerva]
     const node = children[nodeIndex];
 
     this.#textNodes.delete(id);
+    if (!node) {
+      return; // [minerva] A stale index (see enable()).
+    }
     let owns = node.getAttribute("aria-owns");
     if (owns?.includes(id)) {
       owns = owns
@@ -201,6 +231,7 @@ class TextAccessibilityManager {
     if (!children || children.length === 0) {
       return null;
     }
+    this.#ensureSorted(); // [minerva]
 
     const index = binarySearchFirstItem(
       children,
@@ -251,6 +282,30 @@ class TextAccessibilityManager {
     }
 
     return id;
+  }
+
+  // [minerva] Whether #textChildren is in visual order (see enable()).
+  #sorted = false;
+
+  /**
+   * [minerva] Sort the text divs into visual order, once per enable(), the
+   * first time an annotation is placed (or a kept one restored), reading each
+   * div's rect once (n reads instead of ~2·n·log2(n)). Same comparator, same
+   * layout state, hence the same order as the former eager sort. The rects
+   * aren't kept: they're viewport-relative and go stale on scroll and zoom.
+   */
+  #ensureSorted() {
+    if (this.#sorted) {
+      return;
+    }
+    this.#sorted = true;
+    const rects = new Map();
+    for (const child of this.#textChildren) {
+      rects.set(child, child.getBoundingClientRect());
+    }
+    this.#textChildren.sort((a, b) =>
+      TextAccessibilityManager.#compareRects(rects.get(a), rects.get(b))
+    );
   }
 }
 

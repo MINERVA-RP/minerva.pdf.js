@@ -161,9 +161,35 @@ class LoopbackPort {
   }
 }
 
+/**
+ * [minerva] The defaults of the `getDocument` parameters that depend on the
+ * platform (outside of Node.js), as a function of the user agent so that the
+ * unit tests can try any platform.
+ *
+ * - `isImageDecoderSupported`: off in Chromium (see its JSDoc in `api.js` for
+ *   the bugs). Upstream detects Chromium by `globalThis.chrome` alone, which
+ *   embedded Chromium (e.g. Android System WebView) needn't define, and then
+ *   got `ImageDecoder` anyway; the user agent names the engine ("Chrome/").
+ * - `useSystemFonts`: off on Android, where there is almost no chance of having
+ *   the font that's wanted (issue 18210, bug 1882613). pdf.js's own viewer
+ *   only does this through its `AppOptions`, which the API never sees.
+ *
+ * @param {string} userAgent - As `navigator.userAgent`.
+ * @param {boolean} [hasChromeGlobal] - Whether `globalThis.chrome` exists.
+ * @returns {{isImageDecoderSupported: boolean, useSystemFonts: boolean}}
+ */
+function getPlatformApiDefaults(userAgent, hasChromeGlobal = false) {
+  const isChromium = hasChromeGlobal || /\bChrom(?:e|ium)\//.test(userAgent);
+  return {
+    isImageDecoderSupported: userAgent.includes("Firefox") || !isChromium,
+    useSystemFonts: !userAgent.includes("Android"),
+  };
+}
+
 export {
   getDataProp,
   getFactoryUrlProp,
+  getPlatformApiDefaults, // [minerva]
   getUrlProp,
   isNameProxy,
   isRefProxy,

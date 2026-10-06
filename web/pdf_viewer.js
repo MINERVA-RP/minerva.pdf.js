@@ -28,6 +28,9 @@
 // eslint-disable-next-line max-len
 /** @typedef {import("./base_download_manager.js").BaseDownloadManager} BaseDownloadManager */
 /** @typedef {import("./l10n.js").L10n} L10n */
+// [minerva] See the `prerenderPages` option.
+// eslint-disable-next-line max-len
+/** @typedef {import("./pdf_rendering_queue.js").PreRenderPages} PreRenderPages */
 
 import {
   AnnotationEditorType,
@@ -65,6 +68,7 @@ import {
   VERTICAL_PADDING,
   watchScroll,
 } from "./ui_utils.js";
+import { AppOptions } from "./app_options.js"; // [minerva]
 import { GenericL10n } from "web-null_l10n";
 import { PDFPageView } from "./pdf_page_view.js";
 import { PDFRenderingQueue } from "./pdf_rendering_queue.js";
@@ -72,6 +76,12 @@ import { RenderingStates } from "./renderable_view.js";
 import { SimpleLinkService } from "./pdf_link_service.js";
 
 const DEFAULT_CACHE_SIZE = 10;
+
+// [minerva] See the `refitOnResize` option: the shortest time between two
+// refits while the container keeps being resized, and how long the pages are
+// only CSS-scaled after the last one.
+const REFIT_ON_RESIZE_INTERVAL = 100;
+const REFIT_ON_RESIZE_DRAWING_DELAY = 150;
 
 const PagesCountLimit = {
   FORCE_SCROLL_MODE_PAGE: 10000,
@@ -84,6 +94,19 @@ function isValidAnnotationEditorMode(mode) {
     Object.values(AnnotationEditorType).includes(mode) &&
     mode !== AnnotationEditorType.DISABLE
   );
+}
+
+// [minerva] See the `fitPadding` option: "auto", a `{ h, v }` object of
+// finite, non-negative numbers, or `null`.
+function normalizeFitPadding(value) {
+  if (value === "auto") {
+    return value;
+  }
+  if (typeof value === "object" && value !== null) {
+    const toPadding = n => (Number.isFinite(n) && n > 0 ? n : 0);
+    return { h: toPadding(value.h), v: toPadding(value.v) };
+  }
+  return null;
 }
 
 /**
@@ -160,6 +183,71 @@ function isValidAnnotationEditorMode(mode) {
  *   use in `pdf_viewer.css`); this avoids invalidating the style of the whole
  *   document, including every other viewer's text layer, on each resize.
  *   The default value is `false`.
+ * @property {PreRenderPages} [prerenderPages] - ([minerva] local option.) How
+ *   many pages to render around the visible ones once those have rendered, so
+ *   that scrolling either way reveals pages that are already drawn: `lead`
+ *   pages after them in the scroll direction and `trail` pages before them,
+ *   nearest first. In spread modes, except with horizontal scrolling, one more
+ *   page is rendered ahead (as by default). While zooming, and while scrolling
+ *   too fast for the zoomed-in detail views to keep up, only the default page
+ *   ahead is rendered. The page cache grows when needed to hold the visible
+ *   pages plus this window, so that rendering it never evicts a page it still
+ *   needs. The default value is `null`, i.e. one page ahead (two in the spread
+ *   modes above).
+ * @property {number} [pageCacheSize] - ([minerva] local option.) The minimum
+ *   number of rendered pages to keep (with their canvases and layers) before
+ *   the least recently rendered ones are destroyed. The cache always holds at
+ *   least twice the number of visible pages plus one, and every page that the
+ *   rendering queue renders for the current position (see `prerenderPages`).
+ *   The default value is `10`.
+ * @property {number} [maxPixelRatio] - ([minerva] local option.) The maximum
+ *   device pixel ratio to render the page canvases at, e.g. `2` renders 4/9 of
+ *   the pixels of a 3x screen. It doesn't apply to the zoomed-in detail views
+ *   (see `enableDetailCanvas`), which keep the full device pixel ratio. Use
+ *   `-1` for no limit. The default value is `-1`, except on phones (`2`).
+ * @property {number} [lazyPageInitThreshold] - ([minerva] local option.) The
+ *   number of pages above which the pages of a document aren't all loaded once
+ *   its first page has rendered (which gives every page its real size, and is
+ *   needed for printing), but only as they are rendered. The default value is
+ *   `5000`.
+ * @property {boolean} [enableAppLayer] - ([minerva] local option.) Give each
+ *   page an `appLayer` element for the embedder's own per-page content, kept
+ *   when the pages are zoomed or rotated; see the `enableAppLayer` option of
+ *   `PDFPageView`. The default value is `false`.
+ * @property {"auto"|FitPadding|null} [fitPadding] - ([minerva] local option.)
+ *   The space, in CSS pixels, that the "page-width", "page-height", "page-fit"
+ *   and "auto" zoom values (and "FitR" destinations) leave around the page(s)
+ *   in the container. `null` keeps the built-in values: 40 pixels across the
+ *   scroll direction, for a scrollbar, and 5 along it. "auto" leaves just
+ *   what the layout needs across the scroll direction, measured from the CSS
+ *   (the page borders, the margins around the pages and the container's
+ *   padding, plus one pixel for rounding), so that "page-width" pages are as
+ *   wide as fits in the container (for a host whose scrollbars take no space);
+ *   it keeps the built-in values with `ScrollMode.HORIZONTAL`. A `{ h, v }`
+ *   object sets the horizontal and vertical space in every scroll mode. See
+ *   also the `fitPadding` property. The default value is `null`.
+ * @property {"width"|"both"|false} [refitOnResize] - ([minerva] local option.)
+ *   Apply the zoom value again when the container is resized, if it's one of
+ *   the named values ("page-width" etc.): on any change of its width
+ *   ("width") or of either dimension ("both"). Keeps the position in the
+ *   document. While the container keeps being resized (e.g. a splitter being
+ *   dragged), the pages are refitted at most every 100 ms, and only redrawn
+ *   once it has stopped. The default value is `false`.
+ * @property {number|string} [minScale] - ([minerva] local option.) The
+ *   smallest scale that a numeric zoom (the `currentScale` and
+ *   `currentScaleValue` setters, `updateScale()`, destinations) can set: a
+ *   number, or a named zoom value (e.g. "page-width") evaluated each time. The
+ *   named values themselves aren't limited. See `clampScale()`. The default
+ *   value is `null`, i.e. no limit beyond `updateScale()`'s own.
+ * @property {number|string} [maxScale] - ([minerva] local option.) The largest
+ *   scale that a numeric zoom can set, as `minScale`. The default value is
+ *   `null`.
+ */
+
+/**
+ * @typedef {Object} FitPadding
+ * @property {number} h - The horizontal space, in CSS pixels.
+ * @property {number} v - The vertical space, in CSS pixels.
  */
 
 class PDFPageViewBuffer {
@@ -228,6 +316,16 @@ class PDFPageViewBuffer {
     firstView?.destroy();
     this.#buf.delete(firstView);
   }
+
+  /**
+   * [minerva] The number of views the buffer holds before it destroys the
+   * least recently pushed one, i.e. the size given to the constructor or to the
+   * last `resize()` (not the number of views it currently holds).
+   * @type {number}
+   */
+  get capacity() {
+    return this.#size;
+  }
 }
 
 /**
@@ -286,6 +384,55 @@ class PDFViewer {
 
   // [minerva] See the `enableRootContainerHeightCss` option.
   #enableRootContainerHeightCss = false;
+
+  // [minerva] See `destroy()`: removes the viewer's own listeners, and makes
+  // `update()` and `forceRendering()` no-ops.
+  #destroyAC = new AbortController();
+
+  #destroyed = false;
+
+  // [minerva] Whether `destroy()` tears down `this.l10n` (only if the viewer
+  // created it).
+  #ownsL10n = false;
+
+  // [minerva] See `releaseRenderingResources()`: no new renders start until
+  // the next `update()`.
+  #renderingReleased = false;
+
+  // [minerva] See the `prerenderPages`, `pageCacheSize` and
+  // `lazyPageInitThreshold` options.
+  #prerenderPages = null;
+
+  #pageCacheSize = DEFAULT_CACHE_SIZE;
+
+  #lazyPageInitThreshold = PagesCountLimit.FORCE_LAZY_PAGE_INIT;
+
+  #enableAppLayer = false; // [minerva] See the `enableAppLayer` option.
+
+  // [minerva] See the `fitPadding` and `refitOnResize` options.
+  #fitPadding = null;
+
+  #fitPaddingCache = null;
+
+  #refitOnResize = false;
+
+  #lastRefitTime = -Infinity;
+
+  #resizeRafId = null;
+
+  #resizeTimeoutId = null;
+
+  // [minerva] The container's `clientWidth` and `clientHeight` as of its last
+  // resize, for `clampScale()`, which mustn't force a layout.
+  #containerSize = null;
+
+  // [minerva] The scale and scroll position waiting for the container to be
+  // laid out, see `#applyPendingView()`.
+  #pendingScaleValue = null;
+
+  #pendingScroll = null;
+
+  #applyingPendingView = false;
 
   #resizeObserver = new ResizeObserver(this.#resizeObserverCallback.bind(this));
 
@@ -369,6 +516,7 @@ class PDFViewer {
       this.removePageBorders = options.removePageBorders || false;
     }
     this.maxCanvasPixels = options.maxCanvasPixels;
+    this.maxPixelRatio = options.maxPixelRatio; // [minerva]
     this.maxCanvasDim = options.maxCanvasDim;
     this.capCanvasAreaFactor = options.capCanvasAreaFactor;
     this.enableDetailCanvas = options.enableDetailCanvas ?? true;
@@ -379,6 +527,7 @@ class PDFViewer {
     if (typeof PDFJSDev === "undefined" || PDFJSDev.test("GENERIC")) {
       this.l10n ||= new GenericL10n();
     }
+    this.#ownsL10n = !!this.l10n && this.l10n !== options.l10n; // [minerva]
     this.#enablePermissions = options.enablePermissions || false;
     this.pageColors = options.pageColors || null;
     this.#mlManager = options.mlManager || null;
@@ -388,6 +537,32 @@ class PDFViewer {
     // [minerva] Off by default: an embedded viewer shouldn't restyle <html>.
     this.#enableRootContainerHeightCss =
       options.enableRootContainerHeightCss === true;
+    // [minerva] Page counts: ignore anything but finite, non-negative numbers.
+    const toCount = n => (Number.isFinite(n) && n > 0 ? Math.floor(n) : 0);
+    const { prerenderPages, pageCacheSize } = options;
+    if (prerenderPages) {
+      this.#prerenderPages = {
+        lead: toCount(prerenderPages.lead),
+        trail: toCount(prerenderPages.trail),
+      };
+    }
+    if (toCount(pageCacheSize) > 0) {
+      this.#pageCacheSize = toCount(pageCacheSize);
+    }
+    this.#lazyPageInitThreshold =
+      options.lazyPageInitThreshold ?? AppOptions.get("lazyPageInitThreshold");
+    this.#enableAppLayer = options.enableAppLayer === true; // [minerva]
+    // [minerva] See the `fitPadding`, `refitOnResize`, `minScale` and
+    // `maxScale` options.
+    this.#fitPadding = normalizeFitPadding(options.fitPadding);
+    this.#refitOnResize =
+      options.refitOnResize === "width" || options.refitOnResize === "both"
+        ? options.refitOnResize
+        : false;
+    /** @type {number|string|null} */
+    this.minScale = options.minScale ?? null;
+    /** @type {number|string|null} */
+    this.maxScale = options.maxScale ?? null;
 
     this.defaultRenderingQueue = !options.renderingQueue;
     if (
@@ -415,7 +590,10 @@ class PDFViewer {
     this.scroll = watchScroll(
       this.container,
       this._scrollUpdate.bind(this),
+      // [minerva] Also removed by `destroy()`.
       abortSignal
+        ? AbortSignal.any([abortSignal, this.#destroyAC.signal])
+        : this.#destroyAC.signal
     );
     this.presentationModeState = PresentationModeState.UNKNOWN;
     this._resetView();
@@ -431,12 +609,16 @@ class PDFViewer {
 
     // Trigger API-cleanup, once thumbnail rendering has finished,
     // if the relevant pageView is *not* cached in the buffer.
-    this.eventBus._on("thumbnailrendered", ({ pageNumber, pdfPage }) => {
-      const pageView = this._pages[pageNumber - 1];
-      if (!this.#buffer.has(pageView)) {
-        pdfPage?.cleanup();
-      }
-    });
+    this.eventBus._on(
+      "thumbnailrendered",
+      ({ pageNumber, pdfPage }) => {
+        const pageView = this._pages[pageNumber - 1];
+        if (!this.#buffer.has(pageView)) {
+          pdfPage?.cleanup();
+        }
+      },
+      { signal: this.#destroyAC.signal } // [minerva] Removed by `destroy()`.
+    );
 
     if (
       (typeof PDFJSDev === "undefined" || PDFJSDev.test("GENERIC")) &&
@@ -886,13 +1068,15 @@ class PDFViewer {
   }
 
   /**
-   * @param {PDFDocumentProxy} pdfDocument
+   * @param {PDFDocumentProxy|null} pdfDocument - The document to display, or
+   *   `null` to close the current one. ([minerva] `null` added to the type.)
    */
   setDocument(pdfDocument) {
     if (this.pdfDocument) {
       this.eventBus.dispatch("pagesdestroy", { source: this });
 
       this._cancelRendering();
+      this.#releasePageViews(); // [minerva]
       this._resetView();
 
       this.findController?.setDocument(null);
@@ -1074,6 +1258,7 @@ class PDFViewer {
             annotationMode,
             imageResourcesPath: this.imageResourcesPath,
             maxCanvasPixels: this.maxCanvasPixels,
+            maxPixelRatio: this.maxPixelRatio, // [minerva]
             maxCanvasDim: this.maxCanvasDim,
             capCanvasAreaFactor: this.capCanvasAreaFactor,
             enableDetailCanvas: this.enableDetailCanvas,
@@ -1084,6 +1269,7 @@ class PDFViewer {
             l10n: this.l10n,
             layerProperties: this._layerProperties,
             enableAutoLinking: this.#enableAutoLinking,
+            enableAppLayer: this.#enableAppLayer, // [minerva]
             minDurationToUpdateCanvas: this.#minDurationToUpdateCanvas,
             commentManager: this.#commentManager,
             abortSignal: this.#abortSignal,
@@ -1116,6 +1302,15 @@ class PDFViewer {
           { once: true, signal }
         );
 
+        // [minerva] The loop below can outlive the document (its pauses span
+        // worker round trips): once the document is replaced or destroyed, stop
+        // requesting pages, and keep late results away from the views and the
+        // `pagesloaded` promise of the *next* document, and out of the console.
+        const isStale = () =>
+          signal.aborted ||
+          pdfDocument !== this.pdfDocument ||
+          pdfDocument.loadingTask.destroyed;
+
         // Fetch all the pages since the viewport is needed before printing
         // starts to create the correct size canvas. Wait until one page is
         // rendered so we don't tie up too many resources early on.
@@ -1138,7 +1333,7 @@ class PDFViewer {
           // resource usage when loading *very* long/large documents.
           if (
             pdfDocument.loadingParams.disableAutoFetch ||
-            pagesCount > PagesCountLimit.FORCE_LAZY_PAGE_INIT
+            pagesCount > this.#lazyPageInitThreshold // [minerva]
           ) {
             // XXX: Printing is semi-broken with auto fetch disabled.
             this._pagesCapability.resolve();
@@ -1151,8 +1346,14 @@ class PDFViewer {
             return;
           }
           for (let pageNum = 2; pageNum <= pagesCount; ++pageNum) {
+            if (isStale()) {
+              return; // [minerva]
+            }
             const promise = pdfDocument.getPage(pageNum).then(
               pdfPage => {
+                if (isStale()) {
+                  return; // [minerva]
+                }
                 const pageView = this._pages[pageNum - 1];
                 if (!pageView.pdfPage) {
                   pageView.setPdfPage(pdfPage);
@@ -1162,6 +1363,9 @@ class PDFViewer {
                 }
               },
               reason => {
+                if (isStale()) {
+                  return; // [minerva]
+                }
                 console.error(
                   `Unable to get page ${pageNum} to initialize viewer`,
                   reason
@@ -1194,6 +1398,11 @@ class PDFViewer {
         }
       })
       .catch(reason => {
+        if (pdfDocument !== this.pdfDocument) {
+          // [minerva] Replaced or destroyed meanwhile (so its first page
+          // rejected): neither an error, nor the *next* document's failure.
+          return;
+        }
         console.error("Unable to initialize viewer", reason);
 
         this._pagesCapability.reject(reason);
@@ -1333,7 +1542,7 @@ class PDFViewer {
     this._currentScale = UNKNOWN_SCALE;
     this._currentScaleValue = null;
     this._pageLabels = null;
-    this.#buffer = new PDFPageViewBuffer(DEFAULT_CACHE_SIZE);
+    this.#buffer = new PDFPageViewBuffer(this.#getBufferSize()); // [minerva]
     this._location = null;
     this._pagesRotation = 0;
     this._optionalContentConfigPromise = null;
@@ -1365,6 +1574,7 @@ class PDFViewer {
 
     this.#cleanupTimeouts();
     this.#cleanupSwitchAnnotationEditorMode();
+    this.#cancelResizeWork(); // [minerva]
   }
 
   #ensurePageViewVisible() {
@@ -1459,6 +1669,14 @@ class PDFViewer {
       // Ensure that rendering always occurs, to avoid showing a blank page,
       // even if the current position doesn't change when the page is scrolled.
       this.update();
+    }
+    // [minerva] Without layout (e.g. a `display: none` container) there's
+    // nothing to scroll (`scrollIntoView` only logs an error): scroll there
+    // once the container is laid out, see `#applyPendingView()`. Reading
+    // `offsetParent` costs nothing extra, `scrollIntoView` starts with it.
+    if (!div.offsetParent && !this.isInPresentationMode) {
+      this.#pendingScroll = { pageNumber: id, pageSpot };
+      return;
     }
 
     if (!pageSpot && !this.isInPresentationMode) {
@@ -1592,6 +1810,14 @@ class PDFViewer {
     let scale = parseFloat(value);
 
     if (scale > 0) {
+      // [minerva] Every numeric scale (the setters, `updateScale()`,
+      // destinations) comes through here: see `clampScale()`.
+      const clampedScale = this.clampScale(scale);
+      if (clampedScale !== scale) {
+        scale = clampedScale;
+        value = clampedScale;
+      }
+      this.#pendingScaleValue = null; // [minerva] See `#applyPendingView()`.
       options.preset = false;
       this.#setScaleUpdatePages(scale, value, options);
     } else {
@@ -1619,12 +1845,17 @@ class PDFViewer {
       } else if (this._scrollMode === ScrollMode.HORIZONTAL) {
         [hPadding, vPadding] = [vPadding, hPadding]; // Swap the padding values.
       }
+      // [minerva] See the `fitPadding` option.
+      [hPadding, vPadding] = this.#getFitPadding(hPadding, vPadding);
+      // [minerva] `clampScale()` passes the size as of the last resize.
+      const { clientWidth, clientHeight } =
+        options.containerSize ?? this.container;
       const pageWidthScale =
-        (((this.container.clientWidth - hPadding) / currentPage.width) *
+        (((clientWidth - hPadding) / currentPage.width) * // [minerva]
           currentPage.scale) /
         this.#pageWidthScaleFactor;
       const pageHeightScale =
-        ((this.container.clientHeight - vPadding) / currentPage.height) *
+        ((clientHeight - vPadding) / currentPage.height) * // [minerva]
         currentPage.scale;
       switch (value) {
         case "page-actual":
@@ -1651,6 +1882,20 @@ class PDFViewer {
           console.error(`#setScale: "${value}" is an unknown zoom value.`);
           return;
       }
+      // [minerva] See `#computePresetScale()`.
+      if (options.dryRun) {
+        options.scale = scale;
+        return;
+      }
+      // [minerva] The container has no layout yet (e.g. `display: none`), so
+      // there's nothing to fit (upstream went on with a negative scale): keep
+      // the value, and apply it once the container is laid out.
+      if (!(scale > 0)) {
+        this._currentScaleValue = value.toString();
+        this.#pendingScaleValue = value;
+        return;
+      }
+      this.#pendingScaleValue = null; // [minerva]
       options.preset = true;
       this.#setScaleUpdatePages(scale, value, options);
     }
@@ -1726,6 +1971,23 @@ class PDFViewer {
       this._setCurrentPageNumber(pageNumber, /* resetCurrentPageView = */ true);
       return;
     }
+    // [minerva] The position depends on the scale, which is waiting for the
+    // container's layout (see `#setScale()`): so must the scroll, see
+    // `#applyPendingView()`.
+    if (this.#pendingScaleValue !== null) {
+      this._setCurrentPageNumber(pageNumber);
+      this.#pendingScroll = {
+        pageNumber,
+        params: {
+          pageNumber,
+          destArray,
+          allowNegativeOffset,
+          ignoreDestinationZoom,
+          center,
+        },
+      };
+      return;
+    }
     let x = 0,
       y = 0;
     let width = 0,
@@ -1794,6 +2056,8 @@ class PDFViewer {
         ) {
           hPadding = vPadding = 0;
         }
+        // [minerva] See the `fitPadding` option.
+        [hPadding, vPadding] = this.#getFitPadding(hPadding, vPadding);
         widthScale =
           (this.container.clientWidth - hPadding) /
           width /
@@ -1888,6 +2152,16 @@ class PDFViewer {
   }
 
   update() {
+    if (this.#destroyed) {
+      return; // [minerva]
+    }
+    // [minerva] Apply a view that waited for the container's layout first, so
+    // the pages aren't rendered at the scale and position it replaces (it
+    // ends with an `update()`); nothing to show until then.
+    if (this.#applyPendingView()) {
+      return;
+    }
+    this.#renderingReleased = false; // [minerva]
     const visible = this._getVisiblePages();
     const visiblePages = visible.views,
       numVisiblePages = visiblePages.length;
@@ -1895,8 +2169,9 @@ class PDFViewer {
     if (numVisiblePages === 0) {
       return;
     }
-    const newCacheSize = Math.max(DEFAULT_CACHE_SIZE, 2 * numVisiblePages + 1);
-    this.#buffer.resize(newCacheSize, visible.ids);
+    // [minerva] See `#getBufferSize()` and `#getIdsToKeep()`.
+    const newCacheSize = this.#getBufferSize(visible);
+    this.#buffer.resize(newCacheSize, this.#getIdsToKeep(visible));
 
     for (const { view, visibleArea } of visiblePages) {
       view.updateVisibleArea(visibleArea);
@@ -2036,6 +2311,7 @@ class PDFViewer {
     if (pageView.pdfPage) {
       return pageView.pdfPage;
     }
+    const { pdfDocument } = this; // [minerva]
     try {
       const pdfPage = await this.pdfDocument.getPage(pageView.id);
       if (!pageView.pdfPage) {
@@ -2043,6 +2319,12 @@ class PDFViewer {
       }
       return pdfPage;
     } catch (reason) {
+      if (
+        pdfDocument !== this.pdfDocument ||
+        pdfDocument?.loadingTask.destroyed
+      ) {
+        return null; // [minerva] Replaced or destroyed meanwhile: not an error.
+      }
       console.error("Unable to get page for page view", reason);
       return null; // Page error -- there is nothing that can be done.
     }
@@ -2064,7 +2346,15 @@ class PDFViewer {
   }
 
   forceRendering(currentlyVisiblePages) {
+    if (this.#destroyed || this.#renderingReleased) {
+      return false; // [minerva]
+    }
     const visiblePages = currentlyVisiblePages || this._getVisiblePages();
+    // [minerva] Before the queue picks a page from the window, see
+    // `#growBuffer()`.
+    if (this.#prerenderPages) {
+      this.#growBuffer(visiblePages);
+    }
     const scrollAhead = this.#getScrollAhead(visiblePages);
     const preRenderExtra =
       this._spreadMode !== SpreadMode.NONE &&
@@ -2088,11 +2378,19 @@ class PDFViewer {
       this._pages,
       scrollAhead,
       preRenderExtra,
-      ignoreDetailViews
+      ignoreDetailViews,
+      this.#prerenderPages && this.#getPreRenderWindow() // [minerva]
     );
 
     if (pageView) {
+      const { pdfDocument } = this; // [minerva]
       this.#ensurePdfPageLoaded(pageView).then(() => {
+        // [minerva] Don't draw a view that was released while its page loaded
+        // (document replaced, viewer destroyed or resources released): it'd
+        // get a canvas and text layer that nothing would ever release again.
+        if (pdfDocument !== this.pdfDocument || this.#renderingReleased) {
+          return;
+        }
         this.renderingQueue.renderView(pageView);
       });
       return true;
@@ -2230,6 +2528,7 @@ class PDFViewer {
   }
 
   _updateScrollMode(pageNumber = null) {
+    this.#fitPaddingCache = null; // [minerva] See `#getFitPadding()`.
     const scrollMode = this._scrollMode,
       viewer = this.viewer;
 
@@ -2295,6 +2594,7 @@ class PDFViewer {
   }
 
   _updateSpreadMode(pageNumber = null) {
+    this.#fitPaddingCache = null; // [minerva] See `#getFitPadding()`.
     if (!this.pdfDocument) {
       return;
     }
@@ -2551,6 +2851,7 @@ class PDFViewer {
           );
         }
         this.#containerTopLeft = null;
+        this.#onContainerResize(); // [minerva]
         break;
       }
     }
@@ -2720,6 +3021,545 @@ class PDFViewer {
     if (!noUpdate) {
       this.update();
     }
+  }
+
+  /**
+   * [minerva] Destroys every page view of the current document: zeroes its
+   * canvas and detail canvas, resets its detail view and cleans up its
+   * `pdfPage`. `_cancelRendering()` already cancels the rendering and the
+   * layers (which also unregisters the text layers from `TextLayerBuilder`'s
+   * static selection listener), but `_resetView()` only takes the pages out of
+   * the DOM, so each canvas kept its backing store until garbage collection;
+   * on repeated reloads those pile up against WebKit's canvas memory limit.
+   */
+  #releasePageViews() {
+    for (const pageView of this._pages) {
+      pageView.destroy();
+    }
+  }
+
+  /**
+   * [minerva] Releases the rendering resources of the pages that have been
+   * rendered, as if they had been evicted from the page cache: their canvases
+   * (detail canvases included) and their text, annotation and other layers.
+   * For a viewer that is kept but not shown (e.g. a background tab), or under
+   * memory pressure.
+   *
+   * Until the next `update()` (on scroll or zoom, or called when the viewer is
+   * shown again) no new rendering starts, so the released pages stay released
+   * even where the container keeps its layout while hidden, e.g. with
+   * `visibility: hidden` or `content-visibility: hidden`, which still lets the
+   * viewer see its pages as visible.
+   *
+   * @param {Object} [options]
+   * @param {boolean} [options.keepVisible] - Keep the pages that are currently
+   *   visible in the container. The default value is `false`.
+   * @returns {number} The number of pages released.
+   */
+  releaseRenderingResources({ keepVisible = false } = {}) {
+    if (this.#destroyed) {
+      return 0;
+    }
+    const visible = keepVisible ? this._getVisiblePages() : null;
+    const keepIds = visible?.ids ?? new Set();
+    let cached = 0,
+      kept = 0;
+    for (const view of this.#buffer) {
+      cached++;
+      if (keepIds.has(view.id)) {
+        kept++;
+      }
+    }
+    // `resize` moves the views to keep to the end of the buffer and destroys
+    // views from its start, so this destroys exactly the other ones...
+    this.#buffer.resize(kept, keepIds);
+    // ... then restore the size that `update()` uses.
+    this.#buffer.resize(this.#getBufferSize(visible));
+    this.#renderingReleased = true;
+    return cached - kept;
+  }
+
+  /**
+   * [minerva] Destroys the viewer. It closes the current document as
+   * `setDocument(null)` does (releasing all its pages), removes the viewer's
+   * own listeners (container scroll and resize, `eventBus`, `document`) and
+   * timeouts, and destroys the rendering queue and the localization service if
+   * the viewer created them. A viewer that is thrown away without this (or
+   * `setDocument(null)`) stays alive for good: its rendered text layers stay
+   * registered with `TextLayerBuilder`'s static selection listener, and
+   * through the DOM and its listeners they keep the page views, canvases and
+   * viewer reachable. Afterwards `update()` and
+   * `forceRendering()` do nothing, and the viewer must not be used again.
+   * The `PDFDocumentProxy` is left to the caller, who should destroy it after
+   * the viewer. Calling this more than once is harmless.
+   */
+  destroy() {
+    if (this.#destroyed) {
+      return;
+    }
+    this.setDocument(null);
+    this.#destroyed = true;
+
+    this.#cleanupTimeouts();
+    this.#cleanupSwitchAnnotationEditorMode();
+    this.#cancelResizeWork();
+    this.#resizeObserver?.disconnect();
+    this.#destroyAC.abort();
+
+    if (this.#ownsL10n) {
+      this.l10n.destroy();
+    }
+    if (this.defaultRenderingQueue) {
+      this.renderingQueue?.destroy();
+    }
+  }
+
+  /**
+   * [minerva] The pages that `forceRendering()` renders around the visible
+   * ones once those have rendered: the `prerenderPages` window, or else the
+   * rendering queue's default of one page ahead; either way one more page ahead
+   * in spread modes (its `preRenderExtra`).
+   * @returns {PreRenderPages}
+   */
+  #getPreRenderWindow() {
+    // As `preRenderExtra` in `forceRendering()`.
+    const extra =
+      this._spreadMode !== SpreadMode.NONE &&
+      this._scrollMode !== ScrollMode.HORIZONTAL
+        ? 1
+        : 0;
+    const { lead, trail } = this.#prerenderPages ?? { lead: 1, trail: 0 };
+    return { lead: lead + extra, trail };
+  }
+
+  /**
+   * [minerva] The size of the page cache for the visible pages `visible`.
+   * Upstream's `max(DEFAULT_CACHE_SIZE, 2 * visiblePages + 1)`, with the
+   * `pageCacheSize` option instead of `DEFAULT_CACHE_SIZE`, and never smaller
+   * than the number of pages that the rendering queue renders for this
+   * position (every page from the first to the last visible one, i.e. "holes"
+   * included, plus `#getPreRenderWindow()`), plus one for a page whose render
+   * starts before the next `update()`, e.g. when scrolling. In a smaller cache
+   * each render would evict (destroy) a page the queue still wants, which it
+   * would then render again, evicting another one, and so on forever.
+   * `update()` applies it, and with `prerenderPages` `forceRendering()` grows
+   * the cache to it for the pages visible when it picks a page to render (see
+   * `#growBuffer()`).
+   * @param {Object} [visible] - As returned by `_getVisiblePages()`; without
+   *   it, the size for a single visible page.
+   * @returns {number}
+   */
+  #getBufferSize(visible = null) {
+    const numVisible = visible?.views.length ?? 0;
+    const span =
+      numVisible > 0
+        ? Math.max(numVisible, visible.last.id - visible.first.id + 1)
+        : 1;
+    const { lead, trail } = this.#getPreRenderWindow();
+    return Math.max(
+      this.#pageCacheSize,
+      2 * numVisible + 1,
+      span + lead + trail + 1
+    );
+  }
+
+  /**
+   * [minerva] The page IDs that `update()` moves to the end of the page cache,
+   * i.e. the pages it evicts last. Upstream's visible pages, and with the
+   * `prerenderPages` option every page the rendering queue renders for this
+   * position. The cache evicts the least recently rendered pages first, which
+   * after a change of scroll direction includes the far side of the window
+   * that is now ahead: rendering the missing pages there would evict pages
+   * that are still wanted, one after the other, each of them to be rendered
+   * again. With the whole window kept, only pages outside it are evicted.
+   * @param {Object} visible - As returned by `_getVisiblePages()`.
+   * @returns {Set<number>}
+   */
+  #getIdsToKeep(visible) {
+    if (!this.#prerenderPages) {
+      return visible.ids;
+    }
+    const { lead, trail } = this.#getPreRenderWindow();
+    const scrollAhead = this.#getScrollAhead(visible);
+    const ids = new Set();
+    for (
+      let id = Math.max(1, visible.first.id - (scrollAhead ? trail : lead)),
+        ii = Math.min(
+          this.pagesCount,
+          visible.last.id + (scrollAhead ? lead : trail)
+        );
+      id <= ii;
+      id++
+    ) {
+      ids.add(id);
+    }
+    return ids;
+  }
+
+  /**
+   * [minerva] With the `prerenderPages` option, called by `forceRendering()`
+   * each time it picks the next page to render: grows the page cache (never
+   * shrinks it, that's for `update()`) to `#getBufferSize()` for the pages
+   * visible now, moving the window to its most recently used end as `update()`
+   * does. `update()` sized the cache for the pages visible then, but more of
+   * them can have come into view since without an `update()`: when the
+   * container grows (which neither scrolls nor zooms), or between a scroll and
+   * the `update()` it schedules. The window around them can then outgrow the
+   * cache, and rendering never settles (see `#getBufferSize()`), the visible
+   * pages blanking and redrawing in turn.
+   * @param {Object} visible - As returned by `_getVisiblePages()`.
+   */
+  #growBuffer(visible) {
+    if (visible.views.length === 0) {
+      return;
+    }
+    const size = this.#getBufferSize(visible);
+    if (size > this.#buffer.capacity) {
+      this.#buffer.resize(size, this.#getIdsToKeep(visible));
+    }
+  }
+
+  /**
+   * [minerva] The space left around the page(s) by the named zoom values, see
+   * the `fitPadding` option. Setting it applies the current zoom value again,
+   * if it's a named one.
+   * @type {"auto"|FitPadding|null}
+   */
+  get fitPadding() {
+    return this.#fitPadding;
+  }
+
+  /**
+   * @param {"auto"|FitPadding|null} value
+   */
+  set fitPadding(value) {
+    const fitPadding = normalizeFitPadding(value);
+    if (JSON.stringify(fitPadding) === JSON.stringify(this.#fitPadding)) {
+      return;
+    }
+    this.#fitPadding = fitPadding;
+    this.#fitPaddingCache = null;
+
+    const scaleValue = this._currentScaleValue;
+    if (this.pdfDocument && scaleValue && isNaN(scaleValue)) {
+      this.#setScale(scaleValue, { noScroll: false });
+    }
+  }
+
+  /**
+   * [minerva] The scale that a named zoom value would set now, for the current
+   * page and container (and the `fitPadding` option), without setting it.
+   * @param {string} value - "page-actual", "page-width", "page-height",
+   *   "page-fit" or "auto".
+   * @returns {number|null} The scale, or `null` without a document, while the
+   *   container isn't laid out, or for any other value.
+   */
+  getScaleForPreset(value) {
+    const scale = this.#computePresetScale(value);
+    return scale > 0 ? scale : null;
+  }
+
+  /**
+   * [minerva] Limits a scale to the `minScale` and `maxScale` options. A named
+   * limit (e.g. "page-width") is evaluated for the current page and the
+   * container's size as of its last resize, so this never forces a layout; if
+   * the limits cross, the smaller one wins. Every numeric zoom is limited this
+   * way when it's set; this is for an embedder's own zoom gestures, so that
+   * they stop where the viewer would.
+   * @param {number} scale
+   * @returns {number}
+   */
+  clampScale(scale) {
+    let min = this.#resolveScaleLimit(this.minScale, MIN_SCALE);
+    const max = this.#resolveScaleLimit(this.maxScale, MAX_SCALE);
+    if (min !== null && max !== null) {
+      min = Math.min(min, max);
+    }
+    return MathClamp(scale, min ?? 0, max ?? Infinity);
+  }
+
+  /**
+   * [minerva] See `clampScale()`.
+   * @param {number|string|null} limit - The `minScale` or `maxScale` option.
+   * @param {number} fallback - For a named limit that can't be evaluated yet
+   *   (no document, or no layout).
+   * @returns {number|null}
+   */
+  #resolveScaleLimit(limit, fallback) {
+    if (typeof limit === "string") {
+      const scale =
+        parseFloat(limit) > 0
+          ? parseFloat(limit)
+          : this.#computePresetScale(limit, this.#containerSize);
+      return scale > 0 ? scale : fallback;
+    }
+    return limit > 0 ? limit : null;
+  }
+
+  /**
+   * [minerva] The scale for the named zoom value `value`, as `#setScale()`
+   * computes it, without setting it.
+   * @param {string} value
+   * @param {Object|null} [containerSize] - The `clientWidth` and `clientHeight`
+   *   to use instead of the container's (reading those can force a layout).
+   * @returns {number|null} The scale (zero or negative when the container is
+   *   too small, or isn't laid out), or `null` without a current page or for a
+   *   value that isn't a named zoom value.
+   */
+  #computePresetScale(value, containerSize = null) {
+    if (parseFloat(value) > 0) {
+      return null; // `#setScale()` would set it.
+    }
+    const options = { dryRun: true, containerSize, scale: null };
+    this.#setScale(value, options);
+    return options.scale;
+  }
+
+  /**
+   * [minerva] The horizontal and vertical space that the named zoom values
+   * leave around the page(s) (see the `fitPadding` option), given upstream's
+   * for the same zoom value, which are kept in presentation mode and with
+   * `removePageBorders`, and by "auto" with `ScrollMode.HORIZONTAL`.
+   * @param {number} hPadding
+   * @param {number} vPadding
+   * @returns {Array<number>}
+   */
+  #getFitPadding(hPadding, vPadding) {
+    const fitPadding = this.#fitPadding;
+    if (!fitPadding || this.isInPresentationMode || this.removePageBorders) {
+      return [hPadding, vPadding];
+    }
+    if (fitPadding !== "auto") {
+      return [fitPadding.h, fitPadding.v];
+    }
+    if (this._scrollMode === ScrollMode.HORIZONTAL) {
+      return [hPadding, vPadding];
+    }
+    // Measured once per layout: cleared on resize, on changes of the scroll or
+    // spread mode, and with the document.
+    this.#fitPaddingCache ??= this.#measureFitPadding();
+    return [this.#fitPaddingCache ?? hPadding, vPadding];
+  }
+
+  /**
+   * [minerva] For `fitPadding: "auto"`: the horizontal space that the layout
+   * takes around the page(s) in a row, read from the computed style (so it
+   * follows the embedder's CSS, and forced-colors mode): the page borders, the
+   * margins of inline-level pages (spreads and wrapped scrolling; the margins
+   * of a block-level page only centre it), the margins, borders and padding of
+   * the elements between the pages and the container, and the container's
+   * padding. Plus one pixel: the page sizes are rounded down with CSS
+   * `round()`, but browsers without it use the exact size, and the container's
+   * `clientWidth` is rounded.
+   * @returns {number|null} `null` if the current page isn't in the container.
+   */
+  #measureFitPadding() {
+    const div = this._pages[this._currentPageNumber - 1]?.div;
+    if (!div || !this.container.contains(div)) {
+      return null;
+    }
+    const sum = (style, props) =>
+      props.reduce((total, prop) => total + (parseFloat(style[prop]) || 0), 0);
+    const pageStyle = getComputedStyle(div);
+    let padding = sum(pageStyle, ["borderLeftWidth", "borderRightWidth"]);
+    if (pageStyle.display.startsWith("inline")) {
+      padding += sum(pageStyle, ["marginLeft", "marginRight"]);
+    }
+    padding *= this.#pageWidthScaleFactor;
+
+    const boxProps = [
+      "marginLeft",
+      "marginRight",
+      "borderLeftWidth",
+      "borderRightWidth",
+      "paddingLeft",
+      "paddingRight",
+    ];
+    let el = div.parentElement;
+    while (el !== this.container) {
+      padding += sum(getComputedStyle(el), boxProps);
+      el = el.parentElement;
+    }
+    padding += sum(getComputedStyle(this.container), [
+      "paddingLeft",
+      "paddingRight",
+    ]);
+    return Math.ceil(padding) + 1;
+  }
+
+  /**
+   * [minerva] Applies the scale and the scroll position that had to wait for
+   * the container to be laid out (e.g. while it, or a parent, is
+   * `display: none`, as in a hidden tab; see `#setScale()`,
+   * `#scrollIntoView()` and `scrollPageIntoView()`), once it is: from
+   * `update()`, and from the container's resize observer. Upstream fitted the
+   * named zoom values to a 0x0 container (a negative scale), only logged an
+   * error instead of scrolling, and recovered from neither once the container
+   * was shown.
+   * @returns {boolean} Whether a view is (still) pending.
+   */
+  #applyPendingView() {
+    if (this.#applyingPendingView) {
+      return true;
+    }
+    if (this.#pendingScaleValue === null && !this.#pendingScroll) {
+      return false;
+    }
+    const { clientWidth, clientHeight } = this.container;
+    if (!clientWidth || !clientHeight) {
+      return true;
+    }
+    const scaleValue = this.#pendingScaleValue,
+      scroll = this.#pendingScroll;
+    this.#pendingScaleValue = null;
+    this.#pendingScroll = null;
+    // `update()` does nothing meanwhile, so that the pages aren't rendered at
+    // the position before the scroll.
+    this.#applyingPendingView = true;
+    try {
+      // Without a scroll of its own, the scale keeps the location, as it does
+      // with layout (e.g. for a hidden tab whose view was laid out before).
+      if (scaleValue !== null) {
+        this.#setScale(scaleValue, { noScroll: !!scroll });
+      }
+      if (scroll?.params) {
+        this.scrollPageIntoView(scroll.params);
+      } else if (scroll) {
+        const pageView = this._pages[scroll.pageNumber - 1];
+        if (pageView) {
+          this.#scrollIntoView(pageView, scroll.pageSpot);
+        }
+      }
+    } finally {
+      this.#applyingPendingView = false;
+    }
+    if (this.#pendingScaleValue !== null || this.#pendingScroll) {
+      return true; // Still too small to fit anything.
+    }
+    this.update();
+    return false;
+  }
+
+  /**
+   * [minerva] Called by the container's resize observer: records its size (see
+   * `clampScale()`), then schedules applying a pending view (see
+   * `#applyPendingView()`) or, with the `refitOnResize` option, fitting a named
+   * zoom value to the new size.
+   */
+  #onContainerResize() {
+    if (this.#destroyed) {
+      return;
+    }
+    this.#fitPaddingCache = null;
+    // Layout is up to date in a resize observer callback.
+    const { clientWidth, clientHeight } = this.container;
+    const previous = this.#containerSize;
+    this.#containerSize = { clientWidth, clientHeight };
+    if (!clientWidth || !clientHeight || !this.pdfDocument) {
+      return;
+    }
+    if (this.#pendingScaleValue !== null || this.#pendingScroll) {
+      this.#scheduleResizeWork(/* throttle = */ false);
+      return;
+    }
+    const scaleValue = this._currentScaleValue;
+    if (
+      this.#refitOnResize &&
+      scaleValue &&
+      isNaN(scaleValue) &&
+      (previous?.clientWidth !== clientWidth ||
+        (this.#refitOnResize === "both" &&
+          previous?.clientHeight !== clientHeight))
+    ) {
+      this.#scheduleResizeWork(/* throttle = */ true);
+    }
+  }
+
+  /**
+   * [minerva] Runs `#onResizeFrame()` in the next animation frame, once for
+   * all the resizes until then. With `throttle`, not before
+   * `REFIT_ON_RESIZE_INTERVAL` has passed since the last refit: while the
+   * container keeps being resized (a splitter being dragged), each refit lays
+   * out every page again, so it mustn't happen on every frame. The last size
+   * is always refitted.
+   * @param {boolean} throttle
+   */
+  #scheduleResizeWork(throttle) {
+    if (this.#resizeRafId !== null) {
+      return;
+    }
+    const wait = throttle
+      ? this.#lastRefitTime + REFIT_ON_RESIZE_INTERVAL - performance.now()
+      : 0;
+    if (wait > 0) {
+      this.#resizeTimeoutId ??= setTimeout(() => {
+        this.#resizeTimeoutId = null;
+        this.#scheduleResizeWork(/* throttle = */ false);
+      }, wait);
+      return;
+    }
+    if (this.#resizeTimeoutId !== null) {
+      clearTimeout(this.#resizeTimeoutId);
+      this.#resizeTimeoutId = null;
+    }
+    this.#resizeRafId = requestAnimationFrame(() => {
+      this.#resizeRafId = null;
+      this.#onResizeFrame();
+    });
+  }
+
+  /**
+   * [minerva] See `#onContainerResize()`.
+   */
+  #onResizeFrame() {
+    if (this.#destroyed || !this.pdfDocument) {
+      return;
+    }
+    if (this.#pendingScaleValue !== null || this.#pendingScroll) {
+      this.#applyPendingView();
+      return;
+    }
+    const scaleValue = this._currentScaleValue;
+    if (
+      !this.#refitOnResize ||
+      !scaleValue ||
+      !isNaN(scaleValue) ||
+      this.isInPresentationMode ||
+      this.isChangingPresentationMode
+    ) {
+      return;
+    }
+    const scale = this.#computePresetScale(scaleValue);
+    if (!(scale > 0) || this.#isSameScale(scale)) {
+      return;
+    }
+    this.#lastRefitTime = performance.now();
+    // As the default viewer does on resize, keeping the location (see
+    // `#setScaleUpdatePages()`), but the pages are only CSS-scaled until the
+    // resizing has stopped (each refit postpones their redrawing again).
+    this.#setScaleUpdatePages(scale, scaleValue, {
+      noScroll: false,
+      preset: true,
+      drawingDelay: REFIT_ON_RESIZE_DRAWING_DELAY,
+    });
+  }
+
+  /**
+   * [minerva] Cancels the work scheduled by `#onContainerResize()`, and drops
+   * any pending view and the measured fit padding (the document is closed).
+   */
+  #cancelResizeWork() {
+    if (this.#resizeRafId !== null) {
+      cancelAnimationFrame(this.#resizeRafId);
+      this.#resizeRafId = null;
+    }
+    if (this.#resizeTimeoutId !== null) {
+      clearTimeout(this.#resizeTimeoutId);
+      this.#resizeTimeoutId = null;
+    }
+    this.#pendingScaleValue = null;
+    this.#pendingScroll = null;
+    this.#fitPaddingCache = null;
   }
 }
 

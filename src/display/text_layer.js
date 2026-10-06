@@ -509,12 +509,22 @@ class TextLayer {
     div.style.lineHeight = 1;
     div.style.fontSize = "1px";
     div.style.position = "absolute";
+    // [minerva] Doesn't affect layout: the probe is still measured attached.
+    div.style.visibility = "hidden";
     div.textContent = "X";
     document.body.append(div);
     // In `display:block` elements contain a single line of text,
     // the height matches the line height (which, when set to 1,
     // matches the actual font size).
-    this.#minFontSize = div.getBoundingClientRect().height;
+    // [minerva] A browser minimum font size can only make the 1px probe
+    // *taller*, so a non-finite or <= 1 height means no minimum is in effect
+    // and the right value is 1. Never cache 0 (WebKit can measure the probe 0
+    // tall under a page zoom below 1, and any engine does when the body isn't
+    // rendered): it is cached for the page's lifetime and turns every span's
+    // `font-size: calc(var(--text-scale-factor) * …)` into 0, so all text
+    // selection and find highlighting silently die.
+    const height = div.getBoundingClientRect().height;
+    this.#minFontSize = Number.isFinite(height) && height > 1 ? height : 1;
     div.remove();
   }
 

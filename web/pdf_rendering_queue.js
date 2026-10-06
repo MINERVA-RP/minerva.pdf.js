@@ -18,6 +18,15 @@
 /** @typedef {import("./pdf_thumbnail_viewer").PDFThumbnailViewer} PDFThumbnailViewer */
 /** @typedef {import("./renderable_view").RenderableView} RenderableView */
 
+/**
+ * [minerva] How many views `PDFRenderingQueue.getHighestPriority` renders
+ * around the visible ones, see its `preRender` parameter.
+ * @typedef {Object} PreRenderPages
+ * @property {number} lead - The number of views after the visible ones, in the
+ *   scroll direction.
+ * @property {number} trail - The number of views before the visible ones.
+ */
+
 import { RenderingCancelledException } from "pdfjs-lib";
 import { RenderingStates } from "./renderable_view.js";
 
@@ -37,9 +46,25 @@ class PDFRenderingQueue {
 
   isThumbnailViewEnabled = false;
 
+  /**
+   * Called once nothing has needed rendering for `idleTimeout` milliseconds,
+   * e.g. to release cached resources (see `PDFDocumentProxy.cleanup`).
+   * ([minerva] JSDoc added, so the generated type isn't just `null`.)
+   * @type {Function|null}
+   */
   onIdle = null;
 
   printing = false;
+
+  /**
+   * [minerva] How long rendering must have been idle before `onIdle` is
+   * called, in milliseconds. The default value is 30 seconds.
+   * @type {number}
+   */
+  idleTimeout = CLEANUP_TIMEOUT;
+
+  // [minerva] Set by `destroy()`.
+  #destroyed = false;
 
   constructor() {
     if (typeof PDFJSDev === "undefined" || PDFJSDev.test("GENERIC")) {
@@ -79,6 +104,10 @@ class PDFRenderingQueue {
       clearTimeout(this.#idleTimeout);
       this.#idleTimeout = null;
     }
+    if (this.#destroyed) {
+      // [minerva] e.g. the `finally` of a render that `destroy()` cancelled.
+      return;
+    }
 
     // Pages have a higher priority than thumbnails, so check them first.
     if (this.#pdfViewer.forceRendering(currentlyVisiblePages)) {
@@ -98,7 +127,10 @@ class PDFRenderingQueue {
     }
 
     if (this.onIdle) {
-      this.#idleTimeout = setTimeout(this.onIdle.bind(this), CLEANUP_TIMEOUT);
+      this.#idleTimeout = setTimeout(
+        this.onIdle.bind(this),
+        this.idleTimeout // [minerva] Was the `CLEANUP_TIMEOUT` constant.
+      );
     }
   }
 
@@ -108,13 +140,25 @@ class PDFRenderingQueue {
    * @param {boolean} scrolledDown
    * @param {boolean} [preRenderExtra]
    * @param {boolean} [ignoreDetailViews]
+   * @param {PreRenderPages|null} [preRender] - ([minerva] local parameter.)
+   *   Once the visible views (and "holes") have rendered, render up to `lead`
+   *   views after them in the scroll direction and up to `trail` views before
+   *   them, nearest first, alternating between the two sides. It replaces the
+   *   single view (two with `preRenderExtra`) rendered by default, which is
+   *   also what is rendered while `ignoreDetailViews` is set (the window fills
+   *   in once zooming or fast scrolling has stopped). Whoever passes it must
+   *   cache at least the visible views plus `lead + trail` views, for the
+   *   views visible at each call (more can come into view between two resizes
+   *   of the cache), or else each render evicts a view that is still wanted
+   *   and rendering never settles. The default value is `null`.
    */
   getHighestPriority(
     visible,
     views,
     scrolledDown,
     preRenderExtra = false,
-    ignoreDetailViews = false
+    ignoreDetailViews = false,
+    preRender = null // [minerva]
   ) {
     /**
      * The state has changed. Figure out which page has the highest priority to
@@ -167,6 +211,17 @@ class PDFRenderingQueue {
       }
     }
 
+    if (preRender && !ignoreDetailViews) {
+      // [minerva] A window of views around the visible ones, see above.
+      return this.#getPreRenderView(
+        views,
+        scrolledDown ? lastId : firstId,
+        scrolledDown ? firstId : lastId,
+        scrolledDown ? 1 : -1,
+        preRender
+      );
+    }
+
     // All the visible views have rendered; try to render next/previous page.
     // (IDs start at 1, so no need to add 1 when `scrolledDown === true`.)
     let preRenderIndex = scrolledDown ? lastId : firstId - 2;
@@ -203,6 +258,9 @@ class PDFRenderingQueue {
    * @param {RenderableView} view
    */
   renderView(view) {
+    if (this.#destroyed) {
+      return false; // [minerva] A destroyed queue starts no new renders.
+    }
     switch (view.renderingState) {
       case RenderingStates.FINISHED:
         return false;
@@ -229,6 +287,60 @@ class PDFRenderingQueue {
         break;
     }
     return true;
+  }
+
+  /**
+   * [minerva] Stops the queue for good: clears a pending `onIdle` call, and
+   * drops `onIdle` and the viewers, so nothing renders or runs afterwards (the
+   * renders the viewer cancels while it is destroyed still settle into
+   * `renderHighestPriority`). `PDFViewer.destroy()` calls this for the queue it
+   * created itself.
+   */
+  destroy() {
+    this.#destroyed = true;
+    if (this.#idleTimeout) {
+      clearTimeout(this.#idleTimeout);
+      this.#idleTimeout = null;
+    }
+    this.onIdle = null;
+    this.#pdfViewer = null;
+    this.#pdfThumbnailViewer = null;
+    this.#highestPriorityPage = null;
+  }
+
+  /**
+   * [minerva] The nearest view of the `preRender` window that hasn't finished
+   * rendering, walking away from the visible views one step at a time: first
+   * on the leading side (in the scroll direction, from `leadEdgeId`), then on
+   * the trailing side (from `trailEdgeId`).
+   * @param {Array} views
+   * @param {number} leadEdgeId - The ID of the last visible view, in the
+   *   scroll direction.
+   * @param {number} trailEdgeId - The ID of the first visible view, in the
+   *   scroll direction.
+   * @param {number} dir - `1` when scrolling down (or right), `-1` otherwise.
+   * @param {PreRenderPages} preRender
+   * @returns {RenderableView|null}
+   */
+  #getPreRenderView(views, leadEdgeId, trailEdgeId, dir, { lead, trail }) {
+    // Steps past `views.length` can't reach a view on either side.
+    const ii = Math.max(lead, trail);
+    for (let step = 1; step <= ii && step <= views.length; step++) {
+      if (step <= lead) {
+        // IDs start at 1, hence the `- 1` (and `views[-1]` is `undefined`).
+        const view = views[leadEdgeId + dir * step - 1];
+        if (view && !this.isViewFinished(view)) {
+          return view;
+        }
+      }
+      if (step <= trail) {
+        const view = views[trailEdgeId - dir * step - 1];
+        if (view && !this.isViewFinished(view)) {
+          return view;
+        }
+      }
+    }
+    return null;
   }
 }
 

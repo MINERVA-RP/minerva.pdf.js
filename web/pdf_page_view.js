@@ -109,6 +109,23 @@ import { XfaLayerBuilder } from "./xfa_layer_builder.js";
  * @property {CommentManager} [commentManager] - The comment manager instance.
  *   to.
  * @property {AbortSignal} [abortSignal]
+ * @property {number} [maxPixelRatio] - ([minerva] local option.) The maximum
+ *   device pixel ratio to render the page canvas at, e.g. `2` renders 4/9 of
+ *   the pixels of a 3x screen. It doesn't apply to the zoomed-in detail view
+ *   (see `enableDetailCanvas`), which keeps the full device pixel ratio. Use
+ *   `-1` for no limit. The default value is `-1`, except on phones (`2`).
+ * @property {boolean} [enableAppLayer] - ([minerva] local option.) Give the
+ *   page an empty `appLayer` element, above the other layers, for the embedder
+ *   to fill with its own per-page content (e.g. highlights and notes). It is
+ *   created when the page starts rendering, and kept when the page is zoomed
+ *   or rotated, so its content doesn't have to be rebuilt. It is sized to the
+ *   page as displayed without the user's rotation (the page's own `/Rotate`
+ *   applied), and rotated with the page by its `data-main-rotation`
+ *   attribute, so its children can be positioned in that frame, e.g. in
+ *   percentages. Removed with the rest of the page's rendering (when the page
+ *   is evicted from the page cache, destroyed or given a new `pdfPage`). The
+ *   "applayercreated" and "applayerremoved" events, with `{ source,
+ *   pageNumber, div }`, report both. The default value is `false`.
  */
 
 const DEFAULT_LAYER_PROPERTIES =
@@ -133,6 +150,7 @@ const LAYERS_ORDER = new Map([
   ["annotationLayer", 2],
   ["annotationEditorLayer", 3],
   ["xfaLayer", 3],
+  ["appLayer", 4], // [minerva] See the `enableAppLayer` option.
 ]);
 
 class PDFPageView extends BasePDFPageView {
@@ -145,6 +163,8 @@ class PDFPageView extends BasePDFPageView {
   #commentManager = null;
 
   #enableAutoLinking = true;
+
+  #enableAppLayer = false; // [minerva]
 
   #hasRestrictedScaling = false;
 
@@ -172,7 +192,7 @@ class PDFPageView extends BasePDFPageView {
     regularAnnotations: true,
   };
 
-  #layers = [null, null, null, null];
+  #layers = [null, null, null, null, null]; // [minerva] + appLayer
 
   /**
    * @param {PDFPageViewOptions} options
@@ -201,10 +221,13 @@ class PDFPageView extends BasePDFPageView {
     this.enableDetailCanvas = options.enableDetailCanvas ?? true;
     this.maxCanvasPixels =
       options.maxCanvasPixels ?? AppOptions.get("maxCanvasPixels");
+    this.maxPixelRatio =
+      options.maxPixelRatio ?? AppOptions.get("maxPixelRatio"); // [minerva]
     this.maxCanvasDim = options.maxCanvasDim || AppOptions.get("maxCanvasDim");
     this.capCanvasAreaFactor =
       options.capCanvasAreaFactor ?? AppOptions.get("capCanvasAreaFactor");
     this.#enableAutoLinking = options.enableAutoLinking !== false;
+    this.#enableAppLayer = options.enableAppLayer === true; // [minerva]
     this.#commentManager = options.commentManager || null;
 
     this.l10n = options.l10n;
@@ -225,6 +248,8 @@ class PDFPageView extends BasePDFPageView {
     this.xfaLayer = null;
     this.structTreeLayer = null;
     this.drawLayer = null;
+    /** @type {HTMLDivElement|null} ([minerva] See `enableAppLayer`.) */
+    this.appLayer = null;
 
     this.detailView = null;
 
@@ -297,9 +322,11 @@ class PDFPageView extends BasePDFPageView {
       imageResourcesPath: this.imageResourcesPath,
       enableDetailCanvas: this.enableDetailCanvas,
       maxCanvasPixels: this.maxCanvasPixels,
+      maxPixelRatio: this.maxPixelRatio, // [minerva]
       maxCanvasDim: this.maxCanvasDim,
       capCanvasAreaFactor: this.capCanvasAreaFactor,
       enableAutoLinking: this.#enableAutoLinking,
+      enableAppLayer: this.#enableAppLayer, // [minerva]
       commentManager: this.#commentManager,
       l10n: this.l10n,
     });
@@ -349,6 +376,7 @@ class PDFPageView extends BasePDFPageView {
       /* mustFlip = */ true,
       /* mustRotate = */ false
     );
+    this.#setAppLayerDimensions(); // [minerva]
   }
 
   updatePageNumber(newPageNumber) {
@@ -619,6 +647,9 @@ class PDFPageView extends BasePDFPageView {
     keepTextLayer = false,
     keepCanvasWrapper = false,
     preserveDetailViewState = false,
+    keepAppLayer = false, // [minerva] See `enableAppLayer`.
+    hideKeptLayers = true, // [minerva] See `update()`.
+    hideKeptTextLayer = hideKeptLayers, // [minerva] See `update()`.
   } = {}) {
     const keepPdfBugGroups = this.pdfPage?._pdfBug ?? false;
 
@@ -639,7 +670,8 @@ class PDFPageView extends BasePDFPageView {
         (keepAnnotationEditorLayer && this.annotationEditorLayer?.div) || null,
       xfaLayerNode = (keepXfaLayer && this.xfaLayer?.div) || null,
       textLayerNode = (keepTextLayer && this.textLayer?.div) || null,
-      canvasWrapperNode = (keepCanvasWrapper && this.#canvasWrapper) || null;
+      canvasWrapperNode = (keepCanvasWrapper && this.#canvasWrapper) || null,
+      appLayerNode = (keepAppLayer && this.appLayer) || null; // [minerva]
     for (let i = childNodes.length - 1; i >= 0; i--) {
       const node = childNodes[i];
       switch (node) {
@@ -648,6 +680,7 @@ class PDFPageView extends BasePDFPageView {
         case xfaLayerNode:
         case textLayerNode:
         case canvasWrapperNode:
+        case appLayerNode: // [minerva]
           continue;
       }
       if (keepPdfBugGroups && node.classList.contains("pdfBugGroupsLayer")) {
@@ -660,8 +693,10 @@ class PDFPageView extends BasePDFPageView {
       }
     }
     div.removeAttribute("data-loaded");
+    this.#removeAppLayer(appLayerNode); // [minerva]
 
-    if (annotationLayerNode) {
+    // [minerva] `hideKeptLayers`, `hideKeptTextLayer`: see `update()`.
+    if (annotationLayerNode && hideKeptLayers) {
       // Hide the annotation layer until all elements are resized
       // so they are not displayed on the already resized page.
       this.annotationLayer.hide();
@@ -674,7 +709,7 @@ class PDFPageView extends BasePDFPageView {
       // so they are not displayed on the already resized page.
       this.xfaLayer.hide();
     }
-    if (textLayerNode) {
+    if (textLayerNode && hideKeptTextLayer) {
       this.textLayer.hide();
     }
     this.structTreeLayer?.hide();
@@ -711,6 +746,7 @@ class PDFPageView extends BasePDFPageView {
       keepXfaLayer: true,
       keepTextLayer: true,
       keepCanvasWrapper: true,
+      keepAppLayer: true, // [minerva]
     });
   }
 
@@ -776,6 +812,8 @@ class PDFPageView extends BasePDFPageView {
     this.#useThumbnailCanvas.directDrawing = true;
 
     const totalRotation = (this.rotation + this.pdfPageRotate) % 360;
+    // [minerva] See the `reset()` call below.
+    const rotationChanged = totalRotation !== this.viewport.rotation;
     this.viewport = this.viewport.clone({
       scale: this.scale * PixelsPerInch.PDF_TO_CSS_UNITS,
       rotation: totalRotation,
@@ -849,6 +887,30 @@ class PDFPageView extends BasePDFPageView {
       keepCanvasWrapper: true,
       // It will be reset by the .update call below
       preserveDetailViewState: true,
+      // [minerva] The app layer is sized in CSS units and rotated by its
+      // `data-main-rotation`, so it's already correct for the new scale and
+      // rotation: keep it, with its content, instead of making the embedder
+      // rebuild it on every zoom.
+      keepAppLayer: true,
+      // [minerva] Upstream hid the kept text and annotation layers
+      // (`display: none`) until the page has re-rendered, which collapses the
+      // user's text selection in them, makes the find highlights flicker
+      // (hiding disables the `TextHighlighter`, which rewrites the highlighted
+      // spans), blurs a focused form field and leaves anything anchored to a
+      // link or a text span without its anchor. Only a rotation needs it: on a
+      // scale-only change their size, the positions of their children and the
+      // text layer's font sizes all follow the `--scale-factor` CSS variable
+      // (each text span's `--scale-x`, which hardly depends on the scale, is
+      // only updated by the re-render). So the annotation layer (a few
+      // elements) stays visible. A visible text layer isn't free, though: the
+      // browser then restyles and lays out each of its spans (thousands per
+      // page, on every rendered page, not just the visible ones) at the new
+      // scale right away, where a hidden one costs nothing until it's shown
+      // again, once re-rendered (on a phone profile, keeping them all visible
+      // made the zoom commit's stall ~40% longer). So it's only kept visible
+      // while it's in use, see `TextLayerBuilder.isInUse()`.
+      hideKeptLayers: rotationChanged,
+      hideKeptTextLayer: rotationChanged || !this.textLayer?.isInUse(),
     });
 
     this.detailView?.update({ underlyingViewUpdated: true });
@@ -857,6 +919,15 @@ class PDFPageView extends BasePDFPageView {
   #computeScale() {
     const { width, height } = this.viewport;
     const outputScale = (this.outputScale = new OutputScale());
+
+    // [minerva] Render the page canvas at no more than `maxPixelRatio`, and let
+    // the browser upscale it. The detail view (`PDFPageDetailView`) still uses
+    // the full device pixel ratio, so zoomed-in text stays sharp, and as the
+    // limits below then see fewer pixels it only takes over at a higher zoom.
+    if (this.maxPixelRatio > 0 && outputScale.sx > this.maxPixelRatio) {
+      outputScale.sx = this.maxPixelRatio;
+      outputScale.sy = this.maxPixelRatio;
+    }
 
     if (
       (typeof PDFJSDev === "undefined" || PDFJSDev.test("GENERIC")) &&
@@ -1041,6 +1112,7 @@ class PDFPageView extends BasePDFPageView {
     this.renderingState = RenderingStates.RUNNING;
 
     const canvasWrapper = this._ensureCanvasWrapper();
+    this.#ensureAppLayer(); // [minerva]
 
     if (
       !this.textLayer &&
@@ -1269,6 +1341,63 @@ class PDFPageView extends BasePDFPageView {
     return directDrawing && initialOptionalContent && regularAnnotations
       ? this.canvas
       : null;
+  }
+
+  /**
+   * [minerva] Size the app layer to the page box without the user's rotation
+   * (the intrinsic `/Rotate` stays applied), reusing the page's own size
+   * strings, which follow zooming through CSS variables alone, and rotate it
+   * by the user's rotation with the `[data-main-rotation]` rules. Not
+   * `setLayerDimensions()`: it sizes from the unrotated `rawDims` and sets the
+   * total rotation, i.e. the frame of the text and annotation layers, which
+   * differs from this one on pages with a `/Rotate` entry.
+   */
+  #setAppLayerDimensions() {
+    const { appLayer, div } = this;
+    if (!appLayer) {
+      return;
+    }
+    const { style } = div;
+    const flip = this.rotation % 180 !== 0;
+    appLayer.style.width = flip ? style.height : style.width;
+    appLayer.style.height = flip ? style.width : style.height;
+    appLayer.setAttribute("data-main-rotation", this.rotation);
+  }
+
+  /**
+   * [minerva] Create the app layer (see `enableAppLayer`) if it's missing.
+   */
+  #ensureAppLayer() {
+    if (!this.#enableAppLayer || this.appLayer) {
+      return;
+    }
+    const appLayer = (this.appLayer = document.createElement("div"));
+    appLayer.className = "appLayer";
+    this.#setAppLayerDimensions();
+    this.#addLayer(appLayer, "appLayer");
+    this.eventBus.dispatch("applayercreated", {
+      source: this,
+      pageNumber: this.id,
+      div: appLayer,
+    });
+  }
+
+  /**
+   * [minerva] Drop the app layer, unless it's `keptNode`, and report it.
+   */
+  #removeAppLayer(keptNode) {
+    const { appLayer } = this;
+    if (!appLayer || appLayer === keptNode) {
+      return;
+    }
+    this.appLayer = null;
+    appLayer.remove();
+    this.#layers[LAYERS_ORDER.get("appLayer")] = null;
+    this.eventBus.dispatch("applayerremoved", {
+      source: this,
+      pageNumber: this.id,
+      div: appLayer,
+    });
   }
 }
 

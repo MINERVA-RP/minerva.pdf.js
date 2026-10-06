@@ -33,6 +33,57 @@ if (typeof PDFJSDev === "undefined" || PDFJSDev.test("GENERIC")) {
   if (isAndroid) {
     compatParams.set("useSystemFonts", false);
   }
+
+  // [minerva] Device-class rendering policy, see `getMinervaCompatParams`.
+  for (const [name, value] of getMinervaCompatParams(navigator)) {
+    compatParams.set(name, value);
+  }
+}
+
+/**
+ * [minerva] Compatibility values that the app (which may not branch on the
+ * user agent itself) relies on, on top of upstream's above; a function of the
+ * `navigator` fields so that the unit tests can try any device.
+ *
+ * Phones, i.e. iPhones and Android devices whose user agent says "Mobile"
+ * (Android tablets' don't), render the page canvases at a device pixel ratio
+ * of at most 2: on a 3x screen that's 4/9 of the pixels to rasterize, upload
+ * and keep in the page cache, for slightly softer small text; zoomed-in
+ * detail views still use the full ratio. They keep upstream's 5 mega-pixel
+ * `maxCanvasPixels`.
+ *
+ * Everything else gets a 16 mega-pixel `maxCanvasPixels`, the value the app
+ * used on every platform before. Upstream's 5 mega-pixels for "mobile" also
+ * covers iPads (iPadOS reports a Mac user agent, hence the `MacIntel` + touch
+ * test), where a page at fit-width in landscape would then render restricted
+ * (soft after every scroll, until its detail view has rendered), while 16
+ * mega-pixels stays below the 16,777,216-pixel canvas area limit of iOS-family
+ * WebKit, above which a canvas silently stays blank. Desktops keep the app's
+ * cap rather than upstream's 2 ** 25.
+ *
+ * @param {Object} params
+ * @param {number} params.maxTouchPoints - As `navigator.maxTouchPoints`.
+ * @param {string} params.platform - As `navigator.platform`.
+ * @param {string} params.userAgent - As `navigator.userAgent`.
+ * @returns {Map<string, number>}
+ */
+function getMinervaCompatParams({ maxTouchPoints, platform, userAgent }) {
+  const params = new Map();
+  // As upstream's checks above.
+  const isAndroid = /Android/.test(userAgent);
+  const isIOS =
+    /\b(iPad|iPhone|iPod)(?=;)/.test(userAgent) ||
+    (platform === "MacIntel" && maxTouchPoints > 1);
+  const isPhone =
+    (isIOS && /\biP(?:hone|od)\b/.test(userAgent)) ||
+    (isAndroid && /\bMobile\b/.test(userAgent));
+
+  if (isPhone) {
+    params.set("maxPixelRatio", 2);
+  } else {
+    params.set("maxCanvasPixels", 16_000_000);
+  }
+  return params;
 }
 
 const OptionKind = {
@@ -334,9 +385,21 @@ const defaultOptions = {
         : -1,
     kind: OptionKind.VIEWER + OptionKind.PREFERENCE,
   },
+  // [minerva] See `PDFViewerOptions.lazyPageInitThreshold`.
+  lazyPageInitThreshold: {
+    /** @type {number} */
+    value: 5000,
+    kind: OptionKind.VIEWER,
+  },
   maxCanvasPixels: {
     /** @type {number} */
     value: 2 ** 25,
+    kind: OptionKind.VIEWER,
+  },
+  // [minerva] See `PDFViewerOptions.maxPixelRatio` (phones: compatParams).
+  maxPixelRatio: {
+    /** @type {number} */
+    value: -1,
     kind: OptionKind.VIEWER,
   },
   minDurationToUpdateCanvas: {
@@ -741,3 +804,4 @@ class AppOptions {
 }
 
 export { AppOptions, OptionKind };
+export { getMinervaCompatParams }; // [minerva] For the unit tests.

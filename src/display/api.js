@@ -21,7 +21,6 @@ import {
   AbortException,
   AnnotationMode,
   assert,
-  FeatureTest,
   getVerbosityLevel,
   info,
   isNodeJS,
@@ -59,6 +58,7 @@ import {
 import {
   getDataProp,
   getFactoryUrlProp,
+  getPlatformApiDefaults, // [minerva]
   getUrlProp,
   isRefProxy,
   LoopbackPort,
@@ -141,6 +141,7 @@ const RENDERING_CANCELLED_TIMEOUT = 100; // ms
  *   The default value is `true` in web environments and `false` in Node.js;
  *   unless `disableFontFace === true` in which case this defaults to `false`
  *   regardless of the environment (to prevent completely broken fonts).
+ *   ([minerva] It also defaults to `false` on Android.)
  * @property {string} [standardFontDataUrl] - The URL where the standard font
  *   files are located. Include the trailing slash.
  * @property {string} [wasmUrl] - The URL where the wasm files are located.
@@ -169,7 +170,8 @@ const RENDERING_CANCELLED_TIMEOUT = 100; // ms
  *   The default value is `true` in web environments and `false` in Node.js.
  *
  *   NOTE: Also temporarily disabled in Chromium browsers, until we no longer
- *   support the affected browser versions, because of various bugs:
+ *   support the affected browser versions, because of various bugs
+ *   ([minerva] including Chromium WebViews, e.g. Android System WebView):
  *
  *    - Crashes when using the BMP decoder with huge images, e.g. issue6741.pdf;
  *      see https://issues.chromium.org/issues/374807001
@@ -287,6 +289,10 @@ function getDocument(src = {}) {
     typeof src.isOffscreenCanvasSupported === "boolean"
       ? src.isOffscreenCanvasSupported
       : !isNodeJS;
+  // [minerva] See `getPlatformApiDefaults` (used below).
+  const platformDefaults = isNodeJS
+    ? null
+    : getPlatformApiDefaults(navigator.userAgent, !!globalThis.chrome);
   const isImageDecoderSupported =
     // eslint-disable-next-line no-nested-ternary
     typeof src.isImageDecoderSupported === "boolean"
@@ -296,7 +302,7 @@ function getDocument(src = {}) {
         ? true
         : typeof PDFJSDev !== "undefined" && PDFJSDev.test("CHROME")
           ? false
-          : !isNodeJS && (FeatureTest.platform.isFirefox || !globalThis.chrome);
+          : !isNodeJS && platformDefaults.isImageDecoderSupported; // [minerva]
   const canvasMaxAreaInBytes = Number.isInteger(src.canvasMaxAreaInBytes)
     ? src.canvasMaxAreaInBytes
     : -1;
@@ -342,7 +348,7 @@ function getDocument(src = {}) {
   const useSystemFonts =
     typeof src.useSystemFonts === "boolean"
       ? src.useSystemFonts
-      : !isNodeJS && !disableFontFace;
+      : !isNodeJS && !disableFontFace && platformDefaults.useSystemFonts; // [minerva]
   const useWorkerFetch =
     typeof src.useWorkerFetch === "boolean"
       ? src.useWorkerFetch
@@ -2952,6 +2958,12 @@ class WorkerTransport {
   }
 
   getPage(pageNumber) {
+    if (this.destroyed) {
+      // [minerva] Reject, as a request made just before destruction does below:
+      // once destruction finishes `messageHandler` is null, and the call threw
+      // synchronously (e.g. inside a caller's loop, as an unhandled rejection).
+      return Promise.reject(new Error("Transport destroyed"));
+    }
     if (
       !Number.isInteger(pageNumber) ||
       pageNumber <= 0 ||

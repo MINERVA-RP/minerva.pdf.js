@@ -160,6 +160,18 @@
   box-sizing: content-box;
 }
 
+/* [minerva] The embedder's per-page layer (the `enableAppLayer` option): sized
+   inline to the page without the user's rotation, and turned with the page by
+   the `[data-main-rotation]` rules above, about its top-left corner. Its
+   children opt in to pointer events. */
+.pdfViewer .page .appLayer {
+  position: absolute;
+  top: 0;
+  left: 0;
+  transform-origin: 0 0;
+  pointer-events: none;
+}
+
 .pdfViewer .dummyPage {
   position: relative;
   width: 0;

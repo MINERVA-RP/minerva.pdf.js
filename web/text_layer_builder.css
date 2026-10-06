@@ -147,6 +147,14 @@
     z-index: 0;
     cursor: default;
     user-select: none;
+    /* [minerva] In an untagged PDF this div is a direct child of .textLayer,
+       so the glyph rule's `> :not(.markedContent)` above (same specificity)
+       also scales it by --min-font-size-inv, around its centre. It has no
+       font-size to compensate, so with a browser minimum font size (e.g. 8 in
+       Android System WebView) the full-layer box used while selecting shrank
+       to a centred 1/8-size box, and drags over gaps outside it jumped the
+       selection to the layer's start/end. */
+    transform: none;
   }
 
   &.selecting .endOfContent {
