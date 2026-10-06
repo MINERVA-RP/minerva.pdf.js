@@ -1140,6 +1140,8 @@ class PDFPageView extends BasePDFPageView {
     ) {
       this._accessibilityManager ||= new TextAccessibilityManager();
 
+      // [minerva] See `PDFViewer`'s `textLayerOptions` option.
+      const textLayerOptions = this.#layerProperties.textLayerOptions;
       this.textLayer = new TextLayerBuilder({
         pdfPage,
         highlighter: this._textHighlighter,
@@ -1153,6 +1155,8 @@ class PDFPageView extends BasePDFPageView {
           this.l10n.resume();
         },
         abortSignal: this.#abortSignal,
+        textDecorator: textLayerOptions?.textDecorator, // [minerva]
+        copyTextTransform: textLayerOptions?.copyTextTransform, // [minerva]
       });
     }
 

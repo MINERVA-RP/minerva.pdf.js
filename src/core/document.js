@@ -628,7 +628,8 @@ class Page {
         intentAny ||
         (intentDisplay &&
           annotation.mustBeViewed(annotationStorage, renderForms) &&
-          annotation.mustBeViewedWhenEditing(isEditing, modifiedIds)) ||
+          annotation.mustBeViewedWhenEditing(isEditing, modifiedIds) &&
+          !this.#isHiddenForDisplay(annotation)) || // [minerva]
         (intentPrint && annotation.mustBePrinted(annotationStorage))
       ) {
         opListPromises.push(
@@ -754,7 +755,11 @@ class Page {
     for (const annotation of annotations) {
       // Get the annotation even if it's hidden because
       // JS can change its display.
-      const isVisible = intentAny || (intentDisplay && annotation.viewable);
+      const isVisible =
+        intentAny ||
+        (intentDisplay &&
+          annotation.viewable &&
+          !this.#isHiddenForDisplay(annotation)); // [minerva]
       if (isVisible || (intentPrint && annotation.printable)) {
         annotationsData.push(annotation.data);
       }
@@ -873,6 +878,15 @@ class Page {
       });
 
     return shadow(this, "_parsedAnnotations", promise);
+  }
+
+  // [minerva] See the `hiddenAnnotationTypes` option of `getDocument`.
+  #isHiddenForDisplay(annotation) {
+    return (
+      this.evaluatorOptions.hiddenAnnotationTypes?.includes(
+        annotation.data.annotationType
+      ) ?? false
+    );
   }
 
   get jsActions() {

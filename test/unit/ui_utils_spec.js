@@ -23,6 +23,7 @@ import {
   isValidRotation,
   parseQueryString,
   removeNullCharacters,
+  scrollIntoView,
 } from "../../web/ui_utils.js";
 
 describe("ui_utils", function () {
@@ -633,6 +634,63 @@ describe("ui_utils", function () {
           backtrackBeforeAllVisibleElements(bsResult, pages, top2)
         ).toEqual(4);
       });
+    });
+  });
+
+  // [minerva] The `behavior` parameter.
+  describe("scrollIntoView", function () {
+    function makeElements({ scrollTop = 0, scrollLeft = 0 } = {}) {
+      const parent = {
+        clientHeight: 800,
+        scrollHeight: 10000,
+        clientWidth: 400,
+        scrollWidth: 400,
+        scrollTop,
+        scrollLeft,
+        scrollToCalls: [],
+        scrollTo(options) {
+          this.scrollToCalls.push(options);
+        },
+      };
+      const element = {
+        offsetParent: parent,
+        offsetTop: 1000,
+        offsetLeft: 20,
+        clientTop: 9,
+        clientLeft: 9,
+      };
+      return { element, parent };
+    }
+
+    it("sets the offsets without a behavior, as upstream", function () {
+      const { element, parent } = makeElements();
+      scrollIntoView(element, { top: -16 });
+      expect(parent.scrollTop).toEqual(993);
+      expect(parent.scrollLeft).toEqual(0);
+      expect(parent.scrollToCalls).toEqual([]);
+
+      scrollIntoView(element, { left: 5, top: 0 });
+      expect(parent.scrollTop).toEqual(1009);
+      expect(parent.scrollLeft).toEqual(34);
+    });
+
+    it("scrolls smoothly over a short distance, vertically only unless asked", function () {
+      const { element, parent } = makeElements({ scrollTop: 600 });
+      scrollIntoView(element, { top: -16 }, "smooth");
+      scrollIntoView(element, { left: 5, top: 0 }, "smooth");
+      expect(parent.scrollToCalls).toEqual([
+        { top: 993, behavior: "smooth" },
+        { top: 1009, left: 34, behavior: "smooth" },
+      ]);
+      expect(parent.scrollTop).toEqual(600);
+      expect(parent.scrollLeft).toEqual(0);
+    });
+
+    it("jumps over a long distance instead of scrolling smoothly", function () {
+      const { element, parent } = makeElements({ scrollTop: 5000 });
+      scrollIntoView(element, null, "smooth");
+      expect(parent.scrollToCalls).toEqual([]);
+      expect(parent.scrollTop).toEqual(1009);
     });
   });
 

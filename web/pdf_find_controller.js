@@ -439,6 +439,17 @@ class PDFFindController {
      */
     this.onIsPageVisible = null;
 
+    /**
+     * [minerva] Callback used to scroll the selected match into view, called
+     * with `{ element, pageIndex, matchIndex }` (as `scrollMatchIntoView`) in
+     * place of the native `element.scrollIntoView()`. While it is set, a match
+     * on a page that is visible (see `onIsPageVisible`) is scrolled to without
+     * first scrolling to the top of its page. See `PDFViewer`'s
+     * `findMatchScroll` option.
+     * @type {function}
+     */
+    this.onScrollMatchIntoView = null;
+
     this.#reset();
     eventBus._on("find", this.#onFind.bind(this));
     eventBus._on("findbarclose", this.#onFindBarClose.bind(this));
@@ -463,6 +474,95 @@ class PDFFindController {
 
   get state() {
     return this.#state;
+  }
+
+  /**
+   * [minerva] Whether the matches of the current query are still being
+   * searched for: once they've all been, a "findmatchescomplete" event (with
+   * the `total`) is dispatched.
+   * @type {boolean}
+   */
+  get matchesPending() {
+    return this._dirtyMatch || this._pendingFindMatches.size > 0;
+  }
+
+  /**
+   * @typedef {Object} FindMatchContext
+   * @property {number} matchIdx - The match's index in `pageMatches`.
+   * @property {string} before - The text before the match.
+   * @property {string} match - The matched text.
+   * @property {string} after - The text after the match.
+   * @property {boolean} truncatedStart - Whether `before` doesn't start the
+   *   page's text.
+   * @property {boolean} truncatedEnd - Whether `after` doesn't end it.
+   */
+
+  /**
+   * [minerva] The matches of a page with the text around them, as searched:
+   * normalized (e.g. hyphenated line ends joined, ligatures expanded, line
+   * ends as spaces), in NFC.
+   * @param {number} pageIndex
+   * @param {Object} [options]
+   * @param {number} [options.before] - The number of characters before each
+   *   match. The default value is `40`.
+   * @param {number} [options.after] - The number of characters after it. The
+   *   default value is `40`.
+   * @returns {Array<FindMatchContext>} Empty while the page hasn't been
+   *   searched for the current query.
+   */
+  getMatchContexts(pageIndex, { before = 40, after = 40 } = {}) {
+    const pairs = this._pageMatchesNormalized[pageIndex];
+    const content = this._pageContents[pageIndex];
+    if (this._dirtyMatch || !pairs || typeof content !== "string") {
+      return [];
+    }
+    const contexts = [];
+    for (let i = 0, ii = pairs.length; i < ii; i += 2) {
+      const index = pairs[i],
+        end = index + pairs[i + 1];
+      const start = Math.max(0, index - before),
+        stop = Math.min(content.length, end + after);
+      contexts.push({
+        matchIdx: i / 2,
+        before: content.slice(start, index).normalize("NFC"),
+        match: content.slice(index, end).normalize("NFC"),
+        after: content.slice(end, stop).normalize("NFC"),
+        truncatedStart: start > 0,
+        truncatedEnd: stop < content.length,
+      });
+    }
+    return contexts;
+  }
+
+  /**
+   * [minerva] Selects a match of the current query, as find-again does: it's
+   * highlighted as selected, scrolled into view, and the UI state updated.
+   * @param {number} pageIndex
+   * @param {number} matchIndex - The match's index in `pageMatches`.
+   * @returns {boolean} Whether there is such a match to select (`false`, e.g.,
+   *   while a new query hasn't been searched for yet).
+   */
+  selectMatch(pageIndex, matchIndex) {
+    const matches = this._pageMatches[pageIndex];
+    if (
+      !this.#state ||
+      this._dirtyMatch ||
+      !matches ||
+      !Number.isInteger(matchIndex) ||
+      matchIndex < 0 ||
+      matchIndex >= matches.length
+    ) {
+      return false;
+    }
+    clearTimeout(this._findTimeout);
+    this._findTimeout = null;
+    this._resumePageIdx = null;
+    this._highlightMatches = true;
+    this._offset.pageIdx = pageIndex;
+    this._offset.matchIdx = matchIndex;
+    this._offset.wrapped = false;
+    this.#updateMatch(/* found = */ true);
+    return true;
   }
 
   /**
@@ -569,6 +669,11 @@ class PDFFindController {
       return;
     }
     this._scrollMatches = false; // Ensure that scrolling only happens once.
+    // [minerva] See `onScrollMatchIntoView`.
+    if (this.onScrollMatchIntoView) {
+      this.onScrollMatchIntoView({ element, pageIndex, matchIndex });
+      return;
+    }
     element.scrollIntoView({ block: "start", inline: "center" });
   }
 
@@ -578,6 +683,7 @@ class PDFFindController {
     this._pdfDocument = null;
     this._pageMatches = [];
     this._pageMatchesLength = [];
+    this._pageMatchesNormalized = []; // [minerva] See `getMatchContexts()`.
     this.#visitedPagesCount = 0;
     this.#state = null;
     // Currently selected match.
@@ -794,6 +900,9 @@ class PDFFindController {
 
     const matches = (this._pageMatches[pageIndex] = []);
     const matchesLength = (this._pageMatchesLength[pageIndex] = []);
+    // [minerva] The matches in the page's normalized text, as (index, length)
+    // pairs, see `getMatchContexts()`.
+    const normalized = (this._pageMatchesNormalized[pageIndex] = []);
     const diffs = this._pageDiffs[pageIndex];
 
     matcherResult?.forEach(({ index, length }) => {
@@ -801,6 +910,7 @@ class PDFFindController {
       if (matchLen) {
         matches.push(matchPos);
         matchesLength.push(matchLen);
+        normalized.push(index, length); // [minerva]
       }
     });
 
@@ -825,6 +935,15 @@ class PDFFindController {
       // For example, in GeckoView we want to have only the final update because
       // the Java side provides only one object to update the counts.
       this.#updateUIResultsCount();
+    }
+
+    // [minerva] Every page has been searched for the current query (not one
+    // still to be started, `_dirtyMatch`): see `matchesPending`.
+    if (this._pendingFindMatches.size === 0 && !this._dirtyMatch) {
+      this._eventBus.dispatch("findmatchescomplete", {
+        source: this,
+        total: this._matchesCountTotal,
+      });
     }
   }
 
@@ -945,7 +1064,14 @@ class PDFFindController {
   }
 
   #updatePage(index) {
-    if (this._scrollMatches && this._selected.pageIdx === index) {
+    if (
+      this._scrollMatches &&
+      this._selected.pageIdx === index &&
+      // [minerva] A visible page is rendered, or about to be: its text layer
+      // scrolls the match into view from where the view is (see
+      // `onScrollMatchIntoView`), with no jump to the top of the page first.
+      !(this.onScrollMatchIntoView && this.onIsPageVisible?.(index + 1))
+    ) {
       // If the page is selected, scroll the page into view, which triggers
       // rendering the page, which adds the text layer. Once the text layer
       // is built, it will attempt to scroll the selected match into view.
@@ -982,6 +1108,7 @@ class PDFFindController {
       this._resumePageIdx = null;
       this._pageMatches.length = 0;
       this._pageMatchesLength.length = 0;
+      this._pageMatchesNormalized.length = 0; // [minerva]
       this.#visitedPagesCount = 0;
       this._matchesCountTotal = 0;
 

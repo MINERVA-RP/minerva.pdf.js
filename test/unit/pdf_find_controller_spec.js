@@ -334,6 +334,167 @@ describe("pdf_find_controller", function () {
     });
   });
 
+  // [minerva] `onScrollMatchIntoView`, see `PDFViewer`'s `findMatchScroll`.
+  it("scrolls to a match on a visible page through `onScrollMatchIntoView`", async function () {
+    const { eventBus, pdfFindController } = await initPdfFindController();
+    const scrollMatch = jasmine.createSpy("onScrollMatchIntoView");
+    pdfFindController.onIsPageVisible = () => true;
+    pdfFindController.onScrollMatchIntoView = scrollMatch;
+
+    await testSearch({
+      eventBus,
+      pdfFindController,
+      state: {
+        query: ["alternate", "solution"],
+      },
+      matchesPerPage: [0, 0, 0, 0, 0, 1, 0, 0, 4, 0, 0, 0, 0, 0],
+      selectedMatch: {
+        pageIndex: 5,
+        matchIndex: 0,
+      },
+    });
+    // The match's page is visible: no jump to its top first.
+    expect(pdfFindController._linkService.page).toEqual(1);
+
+    // Its text layer scrolls the match into view, once.
+    const element = {};
+    const match = { element, pageIndex: 5, matchIndex: 0 };
+    pdfFindController.scrollMatchIntoView(match);
+    pdfFindController.scrollMatchIntoView(match);
+    expect(scrollMatch).toHaveBeenCalledOnceWith(match);
+  });
+
+  // [minerva] `onScrollMatchIntoView`, see `PDFViewer`'s `findMatchScroll`.
+  it("still scrolls to the page of a match on a page that isn't visible", async function () {
+    const { eventBus, pdfFindController } = await initPdfFindController();
+    pdfFindController.onIsPageVisible = () => false;
+    pdfFindController.onScrollMatchIntoView = () => {};
+
+    await testSearch({
+      eventBus,
+      pdfFindController,
+      state: {
+        query: ["alternate", "solution"],
+      },
+      matchesPerPage: [0, 0, 0, 0, 0, 1, 0, 0, 4, 0, 0, 0, 0, 0],
+      selectedMatch: {
+        pageIndex: 5,
+        matchIndex: 0,
+      },
+    });
+    expect(pdfFindController._linkService.page).toEqual(6);
+  });
+
+  // [minerva] `matchesPending`, "findmatchescomplete", `getMatchContexts()`.
+  it("gives the matches' contexts, and signals when every page is searched", async function () {
+    const { eventBus, pdfFindController } = await initPdfFindController();
+    const totals = [];
+    const complete = new Promise(resolve => {
+      eventBus.on("findmatchescomplete", ({ total }) => {
+        totals.push(total);
+        resolve();
+      });
+    });
+    expect(pdfFindController.matchesPending).toEqual(false);
+
+    eventBus.dispatch("find", {
+      source: null,
+      type: "",
+      query: "Dynamic",
+      caseSensitive: false,
+      entireWord: false,
+      findPrevious: false,
+      matchDiacritics: false,
+    });
+    expect(pdfFindController.matchesPending).toEqual(true);
+    // Not searched for yet: no contexts of the previous (no) query.
+    expect(pdfFindController.getMatchContexts(0)).toEqual([]);
+    await complete;
+
+    expect(totals).toEqual([33]);
+    expect(pdfFindController.matchesPending).toEqual(false);
+    const pageMatches = pdfFindController.pageMatches;
+    for (let i = 0; i < 14; i++) {
+      const contexts = pdfFindController.getMatchContexts(i, {
+        before: 10,
+        after: 12,
+      });
+      expect(contexts.length).toEqual(pageMatches[i].length);
+      contexts.forEach((context, matchIdx) => {
+        expect(context.matchIdx).toEqual(matchIdx);
+        expect(context.match.toLowerCase()).toEqual("dynamic");
+        expect(context.before.length).toBeLessThanOrEqual(10);
+        expect(context.after.length).toBeLessThanOrEqual(12);
+      });
+    }
+    // The default 40 characters on either side, in a longer page.
+    const [first] = pdfFindController.getMatchContexts(0);
+    expect(first.after.length).toEqual(40);
+    expect(first.truncatedEnd).toEqual(true);
+  });
+
+  // [minerva] `getMatchContexts()`.
+  it("gives the context of a match across two lines as searched", async function () {
+    const { eventBus, pdfFindController } = await initPdfFindController();
+
+    await testSearch({
+      eventBus,
+      pdfFindController,
+      state: {
+        query: "user experience",
+      },
+      matchesPerPage: [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+      selectedMatch: {
+        pageIndex: 0,
+        matchIndex: 0,
+      },
+    });
+    // The line break is a space in the searched text.
+    const [context] = pdfFindController.getMatchContexts(0);
+    expect(context.match).toEqual("user experience");
+  });
+
+  // [minerva] `selectMatch()`.
+  it("selects a given match", async function () {
+    const { eventBus, pdfFindController } = await initPdfFindController();
+
+    await testSearch({
+      eventBus,
+      pdfFindController,
+      state: {
+        query: "Dynamic",
+      },
+      matchesPerPage: [11, 5, 0, 3, 0, 0, 0, 1, 1, 1, 0, 3, 4, 4],
+      selectedMatch: {
+        pageIndex: 0,
+        matchIndex: 0,
+      },
+    });
+
+    const controlStates = [];
+    const updatedPages = [];
+    eventBus.on("updatefindcontrolstate", ({ state, matchesCount }) => {
+      controlStates.push({ state, matchesCount });
+    });
+    eventBus.on("updatetextlayermatches", ({ pageIndex }) => {
+      updatedPages.push(pageIndex);
+    });
+
+    expect(pdfFindController.selectMatch(13, 2)).toEqual(true);
+    expect(pdfFindController.selected).toEqual({ pageIdx: 13, matchIdx: 2 });
+    expect(controlStates).toEqual([
+      { state: FindState.FOUND, matchesCount: { current: 32, total: 33 } },
+    ]);
+    // The previously selected page, then the selected one.
+    expect(updatedPages).toEqual([0, 13]);
+    expect(pdfFindController._linkService.page).toEqual(14);
+
+    // No such match.
+    expect(pdfFindController.selectMatch(13, 4)).toEqual(false);
+    expect(pdfFindController.selectMatch(2, 0)).toEqual(false);
+    expect(pdfFindController.selected).toEqual({ pageIdx: 13, matchIdx: 2 });
+  });
+
   it("performs a multiple term (phrase) search", async function () {
     // Page 9 contains 'alternate solution' and pages 6 and 9 contain
     // 'solution'. Both should be found for multiple term (phrase) search.

@@ -14,8 +14,12 @@
  */
 
 /** @typedef {import("./event_utils").EventBus} EventBus */
+// [minerva] See text_decorations.js.
+/** @typedef {import("./text_decorations.js").TextDecoration} TextDecoration */
 // eslint-disable-next-line max-len
 /** @typedef {import("./pdf_find_controller").PDFFindController} PDFFindController */
+
+import { appendDecoratedText } from "./text_decorations.js"; // [minerva]
 
 /**
  * @typedef {Object} TextHighlighterOptions
@@ -41,6 +45,7 @@ class TextHighlighter {
     this.pageIdx = pageIndex;
     this.textDivs = null;
     this.textContentItemsStr = null;
+    this.textDecorations = null; // [minerva] See `setTextMapping`.
     this.enabled = false;
   }
 
@@ -52,10 +57,15 @@ class TextHighlighter {
    *
    * @param {Array<Node>} divs
    * @param {Array<string>} texts
+   * @param {Array<Array<TextDecoration>>} [decorations] - ([minerva]) The
+   *   decorations of the text items (see `TextLayerBuilder`'s `textDecorator`
+   *   option), by item index, kept when matches are highlighted and cleared.
+   *   The array is filled in once the items are rendered.
    */
-  setTextMapping(divs, texts) {
+  setTextMapping(divs, texts, decorations = null) {
     this.textDivs = divs;
     this.textContentItemsStr = texts;
+    this.textDecorations = decorations; // [minerva]
   }
 
   /**
@@ -157,7 +167,7 @@ class TextHighlighter {
       return;
     }
     const { findController, pageIdx } = this;
-    const { textContentItemsStr, textDivs } = this;
+    const { textContentItemsStr, textDivs, textDecorations } = this;
 
     const isSelectedPage = pageIdx === findController.selected.pageIdx;
     const selectedMatchIdx = findController.selected.matchIdx;
@@ -182,6 +192,18 @@ class TextHighlighter {
         span.append(div);
         textDivs[divIdx] = span;
         div = span;
+      }
+      // [minerva] Plain text keeps the item's decorations.
+      const decorations = !className && textDecorations?.[divIdx];
+      if (decorations) {
+        appendDecoratedText(
+          div,
+          textContentItemsStr[divIdx],
+          fromOffset,
+          toOffset,
+          decorations
+        );
+        return 0;
       }
       const content = textContentItemsStr[divIdx].substring(
         fromOffset,
@@ -286,7 +308,7 @@ class TextHighlighter {
       return;
     }
     const { findController, matches, pageIdx } = this;
-    const { textContentItemsStr, textDivs } = this;
+    const { textContentItemsStr, textDivs, textDecorations } = this;
     let clearedUntilDivIdx = -1;
 
     // Clear all current matches.
@@ -294,7 +316,20 @@ class TextHighlighter {
       const begin = Math.max(clearedUntilDivIdx, match.begin.divIdx);
       for (let n = begin, end = match.end.divIdx; n <= end; n++) {
         const div = textDivs[n];
-        div.textContent = textContentItemsStr[n];
+        // [minerva] Restore the item's decorations, if any.
+        const decorations = textDecorations?.[n];
+        if (decorations) {
+          div.textContent = "";
+          appendDecoratedText(
+            div,
+            textContentItemsStr[n],
+            0,
+            undefined,
+            decorations
+          );
+        } else {
+          div.textContent = textContentItemsStr[n];
+        }
         div.className = "";
       }
       clearedUntilDivIdx = match.end.divIdx + 1;

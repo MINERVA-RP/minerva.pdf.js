@@ -3398,6 +3398,54 @@ describe("api", function () {
         await loadingTask.destroy();
       });
 
+      // [minerva] The `hiddenAnnotationTypes` option of `getDocument`.
+      it("hides `hiddenAnnotationTypes` annotations from display only", async function () {
+        const filename = "tracemonkey_with_editable_annotations.pdf";
+        const hiddenTask = getDocument(
+          buildGetDocumentParams(filename, {
+            hiddenAnnotationTypes: [
+              AnnotationType.HIGHLIGHT,
+              AnnotationType.FREETEXT,
+            ],
+          })
+        );
+        const plainTask = getDocument(buildGetDocumentParams(filename));
+        const [hiddenDoc, plainDoc] = await Promise.all([
+          hiddenTask.promise,
+          plainTask.promise,
+        ]);
+        const ids = annotations => annotations.map(a => a.id).sort();
+        const beginAnnotations = opList =>
+          opList.fnArray.filter(fn => fn === OPS.beginAnnotation).length;
+
+        // Page 14: the Highlight (998R) is hidden, the Ink (997R) isn't.
+        const page14 = await hiddenDoc.getPage(14);
+        const displayed = ids(await page14.getAnnotations());
+        expect(displayed).not.toContain("998R");
+        expect(displayed).toContain("997R");
+        expect(ids(await page14.getAnnotations({ intent: "any" }))).toContain(
+          "998R"
+        );
+        // Page 13: the FreeText (1000R) is hidden.
+        const page13 = await hiddenDoc.getPage(13);
+        expect(ids(await page13.getAnnotations())).not.toContain("1000R");
+
+        // Both are still found by type...
+        const byType = await hiddenDoc.getAnnotationsByType(
+          new Set([AnnotationType.HIGHLIGHT, AnnotationType.FREETEXT]),
+          null
+        );
+        expect(ids(byType)).toEqual(["1000R", "998R"]);
+
+        // ...but not drawn: one annotation fewer on page 14's canvas.
+        const plainPage14 = await plainDoc.getPage(14);
+        expect(beginAnnotations(await page14.getOperatorList())).toEqual(
+          beginAnnotations(await plainPage14.getOperatorList()) - 1
+        );
+
+        await Promise.all([hiddenTask.destroy(), plainTask.destroy()]);
+      });
+
       it("gets editable annotations after getting annotations on page 13", async function () {
         const loadingTask = getDocument(
           buildGetDocumentParams("tracemonkey_with_editable_annotations.pdf")

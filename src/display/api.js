@@ -160,6 +160,11 @@ const RENDERING_CANCELLED_TIMEOUT = 100; // ms
  * @property {number} [maxImageSize] - The maximum allowed image size in total
  *   pixels, i.e. width * height. Images above this value will not be rendered.
  *   Use -1 for no limit, which is also the default value.
+ * @property {Array<number>} [hiddenAnnotationTypes] - ([minerva] local option.)
+ *   `AnnotationType` values whose annotations are neither drawn nor given an
+ *   annotation-layer element when displaying the pages (e.g. because the
+ *   embedder shows them itself). They still print, and `getAnnotations` with
+ *   the "any" intent and `getAnnotationsByType` still return them.
  * @property {boolean} [isOffscreenCanvasSupported] - Determines if we can use
  *   `OffscreenCanvas` in the worker. Primarily used to improve performance of
  *   image conversion/rendering.
@@ -281,6 +286,10 @@ function getDocument(src = {}) {
   const standardFontDataUrl = getFactoryUrlProp(src.standardFontDataUrl);
   const wasmUrl = getFactoryUrlProp(src.wasmUrl);
   const ignoreErrors = src.stopAtErrors !== true;
+  // [minerva] See the `hiddenAnnotationTypes` option.
+  const hiddenAnnotationTypes = Array.isArray(src.hiddenAnnotationTypes)
+    ? src.hiddenAnnotationTypes.filter(Number.isInteger)
+    : null;
   const maxImageSize =
     Number.isInteger(src.maxImageSize) && src.maxImageSize > -1
       ? src.maxImageSize
@@ -409,6 +418,7 @@ function getDocument(src = {}) {
     enableXfa,
     evaluatorOptions: {
       maxImageSize,
+      hiddenAnnotationTypes, // [minerva]
       disableFontFace,
       ignoreErrors,
       isOffscreenCanvasSupported,

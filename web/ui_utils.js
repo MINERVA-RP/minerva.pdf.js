@@ -76,8 +76,14 @@ const AutoPrintRegExp = /\bprint\s*\(/;
  *   specifying the offset from the top left edge.
  * @param {number} [spot.left]
  * @param {number} [spot.top]
+ * @param {string|null} [behavior] - ([minerva] local parameter.) A
+ *   `ScrollBehavior` for the parent's `scrollTo()`, e.g. "smooth". A smooth
+ *   scroll is made instant when the user prefers reduced motion, or when it
+ *   would cover more than twice the parent's height or width (pages rendered
+ *   on the way, for nothing). The default value, `null`, sets the scroll
+ *   offsets as upstream does.
  */
-function scrollIntoView(element, spot) {
+function scrollIntoView(element, spot, behavior = null) {
   // Assuming offsetParent is available (it's not available when viewer is in
   // hidden iframe or object). We have to scroll: if the offsetParent is not set
   // producing the error. See also animationStarted.
@@ -100,14 +106,37 @@ function scrollIntoView(element, spot) {
       return; // no need to scroll
     }
   }
+  // [minerva] Only scroll horizontally when asked to, see `behavior` below.
+  let hasLeft = false;
   if (spot) {
     if (spot.top !== undefined) {
       offsetY += spot.top;
     }
     if (spot.left !== undefined) {
       offsetX += spot.left;
-      parent.scrollLeft = offsetX;
+      hasLeft = true;
     }
+  }
+  // [minerva] See the `behavior` parameter.
+  if (
+    behavior === "smooth" &&
+    (Math.abs(offsetY - parent.scrollTop) > 2 * parent.clientHeight ||
+      (hasLeft &&
+        Math.abs(offsetX - parent.scrollLeft) > 2 * parent.clientWidth) ||
+      globalThis.matchMedia?.("(prefers-reduced-motion: reduce)").matches)
+  ) {
+    behavior = null;
+  }
+  if (behavior) {
+    parent.scrollTo({
+      top: offsetY,
+      ...(hasLeft && { left: offsetX }),
+      behavior,
+    });
+    return;
+  }
+  if (hasLeft) {
+    parent.scrollLeft = offsetX;
   }
   parent.scrollTop = offsetY;
 }

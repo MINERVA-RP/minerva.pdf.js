@@ -19,6 +19,8 @@
 // eslint-disable-next-line max-len
 /** @typedef {import("../src/display/text_layer_images.js").TextLayerImages} TextLayerImages */
 /** @typedef {import("./text_highlighter").TextHighlighter} TextHighlighter */
+// [minerva] See the `textDecorator` option.
+/** @typedef {import("./text_decorations.js").TextDecoration} TextDecoration */
 // eslint-disable-next-line max-len
 /** @typedef {import("./text_accessibility.js").TextAccessibilityManager} TextAccessibilityManager */
 
@@ -30,6 +32,10 @@ import {
   stopEvent,
   TextLayer,
 } from "pdfjs-lib";
+import {
+  appendDecoratedText,
+  validateTextDecorations,
+} from "./text_decorations.js"; // [minerva]
 import { removeNullCharacters } from "./ui_utils.js";
 
 /**
@@ -41,6 +47,24 @@ import { removeNullCharacters } from "./ui_utils.js";
  * @property {boolean} [enablePermissions]
  * @property {function} [onAppend]
  * @property {AbortSignal} [abortSignal]
+ * @property {TextDecorator} [textDecorator] - ([minerva] local option.) See
+ *   `TextDecorator`.
+ * @property {function(string): string} [copyTextTransform] - ([minerva] local
+ *   option.) What is copied from the text layer, given the selected text
+ *   (Unicode-normalized, as upstream copies it). Not used with
+ *   `enablePermissions`.
+ */
+
+/**
+ * ([minerva]) The ranges of a text item's string to render as spans of their
+ * own (e.g. to style or handle them), called once per item when the layer is
+ * first rendered. The spans are kept in the item's text flow, and through find
+ * highlighting (but a range that a highlight cuts is plain text while it's
+ * shown). See text_decorations.js.
+ * @callback TextDecorator
+ * @param {string} str - The text item's string.
+ * @param {number} itemIndex - The item's index in the page's text items.
+ * @returns {Array<TextDecoration>|null}
  */
 
 /**
@@ -68,6 +92,10 @@ class TextLayerBuilder {
 
   #textLayer = null;
 
+  #textDecorator = null; // [minerva] See the `textDecorator` option.
+
+  #copyTextTransform = null; // [minerva] See the `copyTextTransform` option.
+
   static #textLayers = new Map();
 
   // [minerva] The text layers that the (non-collapsed) selection intersects, as
@@ -86,6 +114,8 @@ class TextLayerBuilder {
     enablePermissions = false,
     onAppend = null,
     abortSignal = null,
+    textDecorator = null,
+    copyTextTransform = null,
   }) {
     this.pdfPage = pdfPage;
     this.highlighter = highlighter;
@@ -93,6 +123,8 @@ class TextLayerBuilder {
     this.#enablePermissions = enablePermissions === true;
     this.#onAppend = onAppend;
     this.#abortSignal = abortSignal;
+    this.#textDecorator = textDecorator; // [minerva]
+    this.#copyTextTransform = copyTextTransform; // [minerva]
 
     this.div = document.createElement("div");
     this.div.tabIndex = 0;
@@ -140,7 +172,13 @@ class TextLayerBuilder {
     this.#rotation = viewport.rotation; // [minerva]
 
     const { textDivs, textContentItemsStr } = this.#textLayer;
-    this.highlighter?.setTextMapping(textDivs, textContentItemsStr);
+    // [minerva] Filled in once rendered, see `#decorate()`.
+    const decorations = this.#textDecorator ? [] : null;
+    this.highlighter?.setTextMapping(
+      textDivs,
+      textContentItemsStr,
+      decorations
+    );
     this.accessibilityManager?.setTextMapping(textDivs);
 
     const textLayer = this.#textLayer; // [minerva]
@@ -156,6 +194,9 @@ class TextLayerBuilder {
       throw new AbortException("TextLayer task cancelled.");
     }
     this.#renderingDone = true;
+    if (decorations) {
+      this.#decorate(textDivs, textContentItemsStr, decorations); // [minerva]
+    }
 
     const endOfContent = document.createElement("div");
     endOfContent.className = "endOfContent";
@@ -251,10 +292,14 @@ class TextLayerBuilder {
       event => {
         if (!this.#enablePermissions) {
           const selection = document.getSelection();
-          event.clipboardData.setData(
-            "text/plain",
-            removeNullCharacters(normalizeUnicode(selection.toString()))
+          let text = removeNullCharacters(
+            normalizeUnicode(selection.toString())
           );
+          // [minerva] See the `copyTextTransform` option.
+          if (this.#copyTextTransform) {
+            text = this.#copyTextTransform(text) ?? text;
+          }
+          event.clipboardData.setData("text/plain", text);
         }
         stopEvent(event);
       },
@@ -263,6 +308,29 @@ class TextLayerBuilder {
 
     TextLayerBuilder.#textLayers.set(div, end);
     TextLayerBuilder.#enableGlobalSelectionListener(); // [minerva] No signal.
+  }
+
+  /**
+   * [minerva] Renders the `textDecorator`'s ranges of each text item (once, as
+   * the layer is first rendered: zooming lays the same spans out again), and
+   * records them for the highlighter, which keeps them.
+   */
+  #decorate(textDivs, textContentItemsStr, decorations) {
+    const decorator = this.#textDecorator;
+    for (let i = 0, ii = textContentItemsStr.length; i < ii; i++) {
+      const str = textContentItemsStr[i];
+      const div = textDivs[i];
+      if (!str || div.nodeType !== Node.ELEMENT_NODE) {
+        continue;
+      }
+      const ranges = validateTextDecorations(decorator(str, i), str.length);
+      if (!ranges) {
+        continue;
+      }
+      decorations[i] = ranges;
+      div.textContent = "";
+      appendDecoratedText(div, str, 0, str.length, ranges);
+    }
   }
 
   static #removeGlobalSelectionListener(textLayerDiv) {

@@ -46,6 +46,11 @@ const LinkTarget = {
  * or destination.
  */
 class PDFLinkService {
+  // [minerva] When `false`, link annotations get the text they cover as their
+  // `aria-label` rather than their `title` (no native tooltip), for embedders
+  // that show their own hover UI.
+  linkTitles = true;
+
   externalLinkEnabled = true;
 
   /**

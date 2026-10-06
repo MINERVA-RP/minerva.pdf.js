@@ -31,6 +31,8 @@
 // [minerva] See the `prerenderPages` option.
 // eslint-disable-next-line max-len
 /** @typedef {import("./pdf_rendering_queue.js").PreRenderPages} PreRenderPages */
+// [minerva] See the `textLayerOptions` option.
+/** @typedef {import("./text_layer_builder.js").TextDecorator} TextDecorator */
 
 import {
   AnnotationEditorType,
@@ -250,12 +252,40 @@ function normalizeFitPadding(value) {
  * @property {number|string} [maxScale] - ([minerva] local option.) The largest
  *   scale that a numeric zoom can set, as `minScale`. The default value is
  *   `null`.
+ * @property {TextLayerOptions} [textLayerOptions] - ([minerva] local option.)
+ *   Hooks for the pages' text layers: see `TextLayerOptions`. The default
+ *   value is `null`.
+ * @property {FindMatchScroll} [findMatchScroll] - ([minerva] local option.)
+ *   Scroll the selected find match into view within the container (see
+ *   `PDFFindController.onScrollMatchIntoView`), rather than with the native
+ *   `Element.scrollIntoView()`, which scrolls every scrollable ancestor (the
+ *   page included). A match on a page that is visible is then scrolled to
+ *   from where the view is, without first jumping to the top of its page. The
+ *   default value is `null`, i.e. upstream's behavior.
  */
 
 /**
  * @typedef {Object} FitPadding
  * @property {number} h - The horizontal space, in CSS pixels.
  * @property {number} v - The vertical space, in CSS pixels.
+ */
+
+/**
+ * @typedef {Object} TextLayerOptions
+ * @property {TextDecorator} [textDecorator] - See `TextLayerBuilder`.
+ * @property {function(string): string} [copyTextTransform] - See
+ *   `TextLayerBuilder`. Not used when the whole document is copied (select
+ *   all).
+ */
+
+/**
+ * @typedef {Object} FindMatchScroll
+ * @property {number} [viewportFraction] - Where the match lands: this fraction
+ *   of the container's height (below its `scroll-padding-top`, see
+ *   `scrollPageIntoView`) from the top. The default value is `0`.
+ * @property {string} [behavior] - The `ScrollBehavior`, e.g. "smooth" (made
+ *   instant when the user prefers reduced motion, or over long distances).
+ *   The default value is `null`, i.e. instant.
  */
 
 class PDFPageViewBuffer {
@@ -419,6 +449,8 @@ class PDFViewer {
 
   #deferHiddenLayers = false; // [minerva] See the `deferHiddenLayers` option.
 
+  #textLayerOptions = null; // [minerva] See the `textLayerOptions` option.
+
   // [minerva] The ids of the pages visible at the last `update()`; see
   // `deferHiddenLayers`.
   #visibleIds = null;
@@ -513,6 +545,13 @@ class PDFViewer {
     if (this.findController) {
       this.findController.onIsPageVisible = pageNumber =>
         this._getVisiblePages().ids.has(pageNumber);
+      // [minerva] See the `findMatchScroll` option.
+      if (options.findMatchScroll) {
+        const { viewportFraction = 0, behavior = null } =
+          options.findMatchScroll;
+        this.findController.onScrollMatchIntoView = ({ element }) =>
+          this.#scrollElementIntoView(element, { viewportFraction, behavior });
+      }
     }
     this._scriptingManager = options.scriptingManager || null;
     this.#textLayerMode = options.textLayerMode ?? TextLayerMode.ENABLE;
@@ -570,6 +609,7 @@ class PDFViewer {
       options.lazyPageInitThreshold ?? AppOptions.get("lazyPageInitThreshold");
     this.#enableAppLayer = options.enableAppLayer === true; // [minerva]
     this.#deferHiddenLayers = options.deferHiddenLayers === true; // [minerva]
+    this.#textLayerOptions = options.textLayerOptions || null; // [minerva]
     // [minerva] See the `fitPadding`, `refitOnResize`, `minScale` and
     // `maxScale` options.
     this.#fitPadding = normalizeFitPadding(options.fitPadding);
@@ -902,6 +942,10 @@ class PDFViewer {
       // `update()`.
       isPageVisible(id) {
         return self.#visibleIds?.has(id) ?? true;
+      },
+      // [minerva] See the `textLayerOptions` option.
+      get textLayerOptions() {
+        return self.#textLayerOptions;
       },
     });
   }
@@ -1682,7 +1726,20 @@ class PDFViewer {
     this.update();
   }
 
-  #scrollIntoView(pageView, pageSpot = null) {
+  /**
+   * @param {PDFPageView} pageView
+   * @param {Object} [pageSpot]
+   * @param {Object} [options] - ([minerva]) `useScrollPadding`: leave the
+   *   container's `scroll-padding-top` above the spot (see
+   *   `scrollPageIntoView`); `viewportFraction`: land the spot this fraction
+   *   of the container's height (below that padding) from its top;
+   *   `behavior`: see `scrollIntoView` in ui_utils.js.
+   */
+  #scrollIntoView(
+    pageView,
+    pageSpot = null,
+    { useScrollPadding = true, viewportFraction = 0, behavior = null } = {}
+  ) {
     const { div, id } = pageView;
 
     // Ensure that `this._currentPageNumber` is correct, when `#scrollIntoView`
@@ -1701,7 +1758,11 @@ class PDFViewer {
     // once the container is laid out, see `#applyPendingView()`. Reading
     // `offsetParent` costs nothing extra, `scrollIntoView` starts with it.
     if (!div.offsetParent && !this.isInPresentationMode) {
-      this.#pendingScroll = { pageNumber: id, pageSpot };
+      this.#pendingScroll = {
+        pageNumber: id,
+        pageSpot,
+        options: { useScrollPadding, viewportFraction, behavior },
+      };
       return;
     }
 
@@ -1717,7 +1778,21 @@ class PDFViewer {
         pageSpot = { left: 0, top: 0 };
       }
     }
-    scrollIntoView(div, pageSpot);
+    // [minerva] Leave room above the spot: the container's
+    // `scroll-padding-top` (e.g. for a status bar that the pages scroll
+    // under), see `scrollPageIntoView`, and the `viewportFraction`.
+    let inset =
+      useScrollPadding && !this.isInPresentationMode
+        ? this.#getScrollPaddingTop()
+        : 0;
+    if (viewportFraction > 0) {
+      inset +=
+        viewportFraction * Math.max(0, this.container.clientHeight - inset);
+    }
+    if (inset) {
+      pageSpot = { left: pageSpot?.left, top: (pageSpot?.top ?? 0) - inset };
+    }
+    scrollIntoView(div, pageSpot, behavior);
 
     // Ensure that the correct *initial* document position is set, when any
     // OpenParameters are used, for documents with non-default Scroll/Spread
@@ -1992,7 +2067,10 @@ class PDFViewer {
    * @property {Array} [destArray] - The original PDF destination array, in the
    *   format: <page-ref> </XYZ|/FitXXX> <args..>
    * @property {boolean} [allowNegativeOffset] - Allow negative page offsets.
-   *   The default value is `false`.
+   *   The default value is `false`. ([minerva]) Such a scroll restores an
+   *   exact position (e.g. keeping the location when zooming), so it ignores
+   *   the container's `scroll-padding-top`, which every other scroll to a
+   *   page or destination leaves above it (as does one that is `center`ed).
    * @property {boolean} [ignoreDestinationZoom] - Ignore the zoom argument in
    *   the destination array. The default value is `false`.
    * @property {string} [center] - Center the view on the specified coordinates.
@@ -2139,8 +2217,10 @@ class PDFViewer {
       }
     }
 
+    // [minerva] See `allowNegativeOffset` above.
+    const useScrollPadding = !allowNegativeOffset && !center;
     if (scale === "page-fit" && !destArray[4]) {
-      this.#scrollIntoView(pageView);
+      this.#scrollIntoView(pageView, null, { useScrollPadding });
       return;
     }
 
@@ -2171,7 +2251,11 @@ class PDFViewer {
       left = Math.max(left, 0);
       top = Math.max(top, 0);
     }
-    this.#scrollIntoView(pageView, /* pageSpot = */ { left, top });
+    this.#scrollIntoView(
+      pageView,
+      /* pageSpot = */ { left, top },
+      { useScrollPadding } // [minerva]
+    );
   }
 
   _updateLocation(firstPage) {
@@ -3531,7 +3615,7 @@ class PDFViewer {
       } else if (scroll) {
         const pageView = this._pages[scroll.pageNumber - 1];
         if (pageView) {
-          this.#scrollIntoView(pageView, scroll.pageSpot);
+          this.#scrollIntoView(pageView, scroll.pageSpot, scroll.options);
         }
       }
     } finally {
@@ -4001,6 +4085,56 @@ class PDFViewer {
     container.scrollLeft += (x - anchor.x) / k;
     container.scrollTop += (y - anchor.y) / k;
     return true;
+  }
+
+  /**
+   * [minerva] The container's `scroll-padding-top`, in CSS pixels: the room
+   * that scrolling to a page or a destination leaves above it (see
+   * `scrollPageIntoView`). `auto`, the initial value, is none. Read when
+   * scrolling there, never while scrolling.
+   * @returns {number}
+   */
+  #getScrollPaddingTop() {
+    const value = getComputedStyle(this.container).scrollPaddingTop;
+    const padding = parseFloat(value) || 0;
+    return value.endsWith("%")
+      ? (padding * this.container.clientHeight) / 100
+      : padding;
+  }
+
+  /**
+   * [minerva] Scrolls an element of a page (e.g. a find match) into view
+   * within the container (see the `findMatchScroll` option): vertically to the
+   * spot given by `viewportFraction`, and horizontally, to its centre, only if
+   * it isn't already within the container's width.
+   * @param {HTMLElement} element
+   * @param {Object} [options] - `viewportFraction` and `behavior`, see
+   *   `#scrollIntoView()`.
+   */
+  #scrollElementIntoView(element, options) {
+    const div = element.closest(".page");
+    const pageView =
+      div && this._pages[(div.getAttribute("data-page-number") | 0) - 1];
+    if (pageView?.div !== div) {
+      return;
+    }
+    const elementRect = element.getBoundingClientRect(),
+      pageRect = div.getBoundingClientRect();
+    const pageSpot = { top: elementRect.top - pageRect.top - div.clientTop };
+    const containerRect = this.container.getBoundingClientRect();
+    if (
+      elementRect.left < containerRect.left ||
+      elementRect.right > containerRect.right
+    ) {
+      pageSpot.left = Math.max(
+        0,
+        elementRect.left -
+          pageRect.left -
+          div.clientLeft -
+          (this.container.clientWidth - elementRect.width) / 2
+      );
+    }
+    this.#scrollIntoView(pageView, pageSpot, options);
   }
 }
 

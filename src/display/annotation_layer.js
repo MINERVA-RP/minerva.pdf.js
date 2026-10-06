@@ -1005,11 +1005,60 @@ class LinkAnnotationElement extends AnnotationElement {
 
     this.container.classList.add("linkAnnotation");
     if (isBound) {
+      this.#exposeLinkData(link); // [minerva]
       this.contentElement = link;
       this.container.append(link);
     }
 
     return this.container;
+  }
+
+  /**
+   * [minerva] Expose what the link does and the text it covers (computed in
+   * the worker) on the element, as `data-link-kind` ("url", "action",
+   * "attachment", "ocg", "dest", "resetform", "js" or "tooltip", in the order
+   * `render()` checks them), `data-dest` (a named destination, or an explicit
+   * one as JSON) and `data-overlaid-text`, so an embedder can classify and
+   * resolve links without measuring the text layer or fetching the page's
+   * annotations again. With `linkService.linkTitles === false`, the covered
+   * text becomes the link's `aria-label` instead of its `title` (tooltip).
+   * @param {HTMLAnchorElement} link
+   */
+  #exposeLinkData(link) {
+    const { data, linkService } = this;
+    let kind;
+    if (data.url) {
+      kind = "url";
+    } else if (data.action) {
+      kind = "action";
+    } else if (data.attachment) {
+      kind = "attachment";
+    } else if (data.setOCGState) {
+      kind = "ocg";
+    } else if (data.dest) {
+      kind = "dest";
+    } else if (data.resetForm) {
+      kind = "resetform";
+    } else if (data.actions) {
+      kind = "js";
+    } else {
+      kind = "tooltip";
+    }
+    link.dataset.linkKind = kind;
+    if (data.dest) {
+      link.dataset.dest =
+        typeof data.dest === "string" ? data.dest : JSON.stringify(data.dest);
+    }
+    if (data.overlaidText) {
+      link.dataset.overlaidText = data.overlaidText;
+      if (
+        linkService.linkTitles === false &&
+        link.title === data.overlaidText
+      ) {
+        link.removeAttribute("title");
+        link.setAttribute("aria-label", data.overlaidText);
+      }
+    }
   }
 
   #setInternalLink() {
