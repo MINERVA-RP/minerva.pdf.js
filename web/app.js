@@ -585,6 +585,10 @@ const PDFViewerApplication = {
       supportsPinchToZoom: this.supportsPinchToZoom,
       enableAutoLinking: AppOptions.get("enableAutoLinking"),
       minDurationToUpdateCanvas: AppOptions.get("minDurationToUpdateCanvas"),
+      // [minerva] The sidebar (views_manager.css) and the toolbar menus
+      // (viewer.css) size themselves from the root `--viewer-container-height`,
+      // which PDFViewer no longer maintains by default.
+      enableRootContainerHeightCss: true,
     }));
 
     renderingQueue.setViewer(pdfViewer);

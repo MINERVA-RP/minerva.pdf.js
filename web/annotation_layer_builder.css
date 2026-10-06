@@ -153,12 +153,18 @@
 
   :is(.linkAnnotation, .buttonWidgetAnnotation.pushButton):not(.hasBorder)
     > a:hover {
-    opacity: 0.2;
-    background-color: rgb(255 255 0);
+    /* [minerva] Themeable link hover: the embedder sets these variables on an
+       ancestor (e.g. to recolor it, or to zero it on touch screens, where
+       :hover sticks after a tap) instead of out-specifying this selector. They
+       are deliberately not declared on .annotationLayer, so the fallbacks keep
+       the upstream look. */
+    opacity: var(--link-hover-opacity, 0.2);
+    background-color: var(--link-hover-background, rgb(255 255 0));
   }
 
   .linkAnnotation.hasBorder:hover {
-    background-color: rgb(255 255 0 / 0.2);
+    /* [minerva] See the link hover variables above. */
+    background-color: var(--link-border-hover-background, rgb(255 255 0 / 0.2));
   }
 
   .hasBorder {

@@ -13,7 +13,12 @@
  * limitations under the License.
  */
 
-import { DOMCanvasFactory } from "../../src/display/canvas_factory.js";
+// [minerva] `BaseCanvasFactory` is a local addition, used only by the
+// per-canvas `willReadFrequently` specs at the end of this file.
+import {
+  BaseCanvasFactory,
+  DOMCanvasFactory,
+} from "../../src/display/canvas_factory.js";
 import { isNodeJS } from "../../src/shared/util.js";
 
 describe("canvas_factory", function () {
@@ -106,6 +111,50 @@ describe("canvas_factory", function () {
       const { canvas, context } = canvasAndContext;
       expect(canvas).toBe(null);
       expect(context).toBe(null);
+    });
+  });
+
+  // [minerva] `create` takes an optional per-canvas `willReadFrequently`, so a
+  // read-back scratch canvas can stay CPU-backed under `enableHWA`.
+  describe("BaseCanvasFactory", function () {
+    class FakeCanvasFactory extends BaseCanvasFactory {
+      _createCanvas(width, height) {
+        return {
+          width,
+          height,
+          getContext(contextType, options) {
+            return { contextType, options };
+          },
+        };
+      }
+    }
+
+    it("`create` derives `willReadFrequently` from `enableHWA`", function () {
+      const gpuFactory = new FakeCanvasFactory({ enableHWA: true });
+      expect(gpuFactory.create(20, 40).context).toEqual({
+        contextType: "2d",
+        options: { willReadFrequently: false },
+      });
+
+      const cpuFactory = new FakeCanvasFactory({ enableHWA: false });
+      expect(cpuFactory.create(20, 40).context).toEqual({
+        contextType: "2d",
+        options: { willReadFrequently: true },
+      });
+    });
+
+    it("`create` lets a single canvas override `willReadFrequently`", function () {
+      const gpuFactory = new FakeCanvasFactory({ enableHWA: true });
+      expect(
+        gpuFactory.create(10, 10, /* willReadFrequently = */ true).context
+          .options
+      ).toEqual({ willReadFrequently: true });
+
+      const cpuFactory = new FakeCanvasFactory({ enableHWA: false });
+      expect(
+        cpuFactory.create(10, 10, /* willReadFrequently = */ false).context
+          .options
+      ).toEqual({ willReadFrequently: false });
     });
   });
 });

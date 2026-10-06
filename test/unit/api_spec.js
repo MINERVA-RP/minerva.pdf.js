@@ -895,6 +895,52 @@ describe("api", function () {
 
       loadingTask._worker.destroy();
     });
+
+    // [minerva] `enableHWA` defaults to `true` (upstream: `false`), so the
+    // page canvas context is GPU-friendly unless the caller opts out.
+    it("enables hardware acceleration unless `enableHWA: false` is passed", async function () {
+      async function getRenderContextOptions(params) {
+        const loadingTask = getDocument(params);
+        const pdfDoc = await loadingTask.promise;
+        const pdfPage = await pdfDoc.getPage(1);
+        const viewport = pdfPage.getViewport({ scale: 0.5 });
+
+        const { canvasFactory } = pdfDoc;
+        const canvasAndCtx = canvasFactory.create(
+          viewport.width,
+          viewport.height
+        );
+        const { canvas } = canvasAndCtx;
+        const contextOptions = [];
+        const getContext = canvas.getContext;
+        canvas.getContext = function (contextType, options) {
+          contextOptions.push(options);
+          return getContext.call(this, contextType, options);
+        };
+        await pdfPage.render({ canvas, viewport }).promise;
+
+        const { enableHWA } = loadingTask._transport;
+        canvasFactory.destroy(canvasAndCtx);
+        await loadingTask.destroy();
+        return { enableHWA, contextOptions };
+      }
+
+      const byDefault = await getRenderContextOptions(
+        basicApiGetDocumentParams
+      );
+      expect(byDefault.enableHWA).toEqual(true);
+      expect(byDefault.contextOptions).toEqual([
+        { alpha: false, willReadFrequently: false },
+      ]);
+
+      const optedOut = await getRenderContextOptions(
+        buildGetDocumentParams(basicApiFileName, { enableHWA: false })
+      );
+      expect(optedOut.enableHWA).toEqual(false);
+      expect(optedOut.contextOptions).toEqual([
+        { alpha: false, willReadFrequently: true },
+      ]);
+    });
   });
 
   describe("PDFWorker", function () {
@@ -3666,6 +3712,35 @@ describe("api", function () {
 Chapter 1 .......................................................... 2
 Paragraph 1.1 ...................................................... 3
 page 1 / 3`);
+    });
+
+    // [minerva] WebKit (and Chromium < 124) lacks ReadableStream async
+    // iteration; getTextContent must not depend on it.
+    it("gets text content, without ReadableStream async iteration", async function () {
+      const proto = ReadableStream.prototype;
+      const keys = [Symbol.asyncIterator, "values"];
+      const descriptors = keys.map(key => [
+        key,
+        Object.getOwnPropertyDescriptor(proto, key),
+      ]);
+      try {
+        for (const key of keys) {
+          delete proto[key];
+        }
+        expect(proto[Symbol.asyncIterator]).toBeUndefined();
+
+        const { items, styles, lang } = await page.getTextContent();
+
+        expect(items.length).toEqual(15);
+        expect(objectSize(styles)).toEqual(5);
+        expect(lang).toEqual("en");
+      } finally {
+        for (const [key, descriptor] of descriptors) {
+          if (descriptor) {
+            Object.defineProperty(proto, key, descriptor);
+          }
+        }
+      }
     });
 
     it("gets text content, with correct properties (issue 8276)", async function () {

@@ -2184,7 +2184,15 @@ class CanvasGraphics {
   get isFontSubpixelAAEnabled() {
     // Checks if anti-aliasing is enabled when scaled text is painted.
     // On Windows GDI scaled fonts looks bad.
-    const tmpCanvas = this.canvasFactory.create(10, 10);
+    // [minerva] Read back with getImageData below, so keep this probe canvas
+    // CPU-backed even when `enableHWA` makes every other canvas GPU-backed: a
+    // synchronous GPU readback could stall every render (this getter is cached
+    // per render task) that remeasures a non-embedded font.
+    const tmpCanvas = this.canvasFactory.create(
+      10,
+      10,
+      /* willReadFrequently = */ true
+    );
     const ctx = tmpCanvas.context;
     ctx.scale(1.5, 1);
     ctx.fillText("I", 0, 10);

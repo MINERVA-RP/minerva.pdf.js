@@ -151,6 +151,15 @@ function isValidAnnotationEditorMode(mode) {
  *   text that look like URLs. The default value is `true`.
  * @property {number} [minDurationToUpdateCanvas] - Minimum duration to wait
  *   before updating the canvas. The default value is `500`.
+ * @property {boolean} [enableRootContainerHeightCss] - ([minerva] local
+ *   option.) Keep the `--viewer-container-height` CSS variable on the document
+ *   root element in sync with the height of the `container`, for UI outside of
+ *   the viewer that depends on it (e.g. the sidebar and menus of the default
+ *   viewer). When disabled, the variable is set on the `viewer` element
+ *   instead, and is only kept up-to-date while in presentation mode (its only
+ *   use in `pdf_viewer.css`); this avoids invalidating the style of the whole
+ *   document, including every other viewer's text layer, on each resize.
+ *   The default value is `false`.
  */
 
 class PDFPageViewBuffer {
@@ -275,6 +284,9 @@ class PDFViewer {
 
   #previousContainerHeight = 0;
 
+  // [minerva] See the `enableRootContainerHeightCss` option.
+  #enableRootContainerHeightCss = false;
+
   #resizeObserver = new ResizeObserver(this.#resizeObserverCallback.bind(this));
 
   #scrollModePageState = null;
@@ -373,6 +385,9 @@ class PDFViewer {
     this.#supportsPinchToZoom = options.supportsPinchToZoom !== false;
     this.#enableAutoLinking = options.enableAutoLinking !== false;
     this.#minDurationToUpdateCanvas = options.minDurationToUpdateCanvas ?? 500;
+    // [minerva] Off by default: an embedded viewer shouldn't restyle <html>.
+    this.#enableRootContainerHeightCss =
+      options.enableRootContainerHeightCss === true;
 
     this.defaultRenderingQueue = !options.renderingQueue;
     if (
@@ -2507,16 +2522,34 @@ class PDFViewer {
   #updateContainerHeightCss(height = this.container.clientHeight) {
     if (height !== this.#previousContainerHeight) {
       this.#previousContainerHeight = height;
-      docStyle.setProperty("--viewer-container-height", `${height}px`);
+      // [minerva] Changing an inherited custom property on <html> makes
+      // WebKit recompute the style of the *whole document* (measured ~1.7s
+      // with several cached viewers holding large text layers), so unless the
+      // root value is needed, scope it to the viewer (like `--scale-factor`,
+      // see #15929): `.pdfViewer .dummyPage` is its only reader here.
+      (this.#enableRootContainerHeightCss
+        ? docStyle
+        : this.viewer.style
+      ).setProperty("--viewer-container-height", `${height}px`);
     }
   }
 
   #resizeObserverCallback(entries) {
     for (const entry of entries) {
       if (entry.target === this.container) {
-        this.#updateContainerHeightCss(
-          Math.floor(entry.borderBoxSize[0].blockSize)
-        );
+        // [minerva] Even scoped to the viewer, every write still invalidates
+        // the viewer's whole subtree (all text-layer spans) on each resize of
+        // every viewer on the page. Outside of the root mode, the value is
+        // only read by `.dummyPage`, which only exists in presentation mode.
+        if (
+          this.#enableRootContainerHeightCss ||
+          this.isInPresentationMode ||
+          this.isChangingPresentationMode
+        ) {
+          this.#updateContainerHeightCss(
+            Math.floor(entry.borderBoxSize[0].blockSize)
+          );
+        }
         this.#containerTopLeft = null;
         break;
       }

@@ -221,7 +221,10 @@ const RENDERING_CANCELLED_TIMEOUT = 100; // ms
  *   and wasm files in the main-thread.
  *   The default value is {DOMBinaryDataFactory}.
  * @property {boolean} [enableHWA] - Enables hardware acceleration for
- *   rendering. The default value is `false`.
+ *   rendering. The default value is `true` ([minerva] upstream: `false`).
+ *   When `false`, page and scratch canvases are created with
+ *   `willReadFrequently: true`, which makes them CPU-backed in Chromium and
+ *   WebKit.
  * @property {Object} [pagesMapper] - The pages mapper that will be used to map
  *   page ids and page numbers. It's used when the page order is changed or some
  *   pages are removed, cloned, etc.
@@ -321,7 +324,13 @@ function getDocument(src = {}) {
     (typeof PDFJSDev !== "undefined" && PDFJSDev.test("GENERIC") && isNodeJS
       ? NodeBinaryDataFactory
       : DOMBinaryDataFactory);
-  const enableHWA = src.enableHWA === true;
+  // [minerva] GPU-backed canvases unless explicitly disabled, as in pdf.js's
+  // own viewer (`AppOptions.enableHWA`). Upstream's `false` default creates
+  // every page and scratch canvas with `willReadFrequently: true`, i.e. on the
+  // CPU, which measurably janks scrolling and zooming (most of all on phones).
+  // The renderer never reads page canvases back; its one read-back scratch
+  // canvas asks for `willReadFrequently` itself (`isFontSubpixelAAEnabled`).
+  const enableHWA = src.enableHWA !== false;
   const enableWebGPU = src.enableWebGPU === true;
   // Start GPU initialisation immediately so it runs in parallel with the
   // worker bootstrap; the resolved boolean is forwarded to the worker.
@@ -1747,7 +1756,15 @@ class PDFPageProxy {
       lang: null,
     };
 
-    for await (const value of readableStream) {
+    // [minerva] Explicit reader loop instead of `for await`: WebKit (and
+    // Chromium < 124) lacks ReadableStream async iteration, so `for await`
+    // threw here and broke find/text extraction on macOS, iOS and Linux.
+    const reader = readableStream.getReader();
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) {
+        break;
+      }
       textContent.lang ??= value.lang;
       Object.assign(textContent.styles, value.styles);
       textContent.items.push(...value.items);

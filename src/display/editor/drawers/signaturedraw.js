@@ -769,7 +769,14 @@ class SignatureExtractor {
 
       let data = null;
       let offset = 0;
-      for await (const chunk of readable) {
+      // [minerva] Explicit reader loop instead of `for await`: WebKit (and
+      // Chromium < 124) lacks ReadableStream async iteration.
+      const reader = readable.getReader();
+      while (true) {
+        const { value: chunk, done } = await reader.read();
+        if (done) {
+          break;
+        }
         data ||= new Uint8Array(new Uint32Array(chunk.buffer, 0, 4)[0]);
         data.set(chunk, offset);
         offset += chunk.length;

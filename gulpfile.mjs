@@ -1004,6 +1004,29 @@ gulp.task("release-brotli", async function (done) {
 function createBuildNumber(done) {
   console.log("\n### Getting extension build number");
 
+  // [minerva] This vendored copy has no upstream Git history (and `git log`
+  // here would describe the host repository instead), so the app's build
+  // script (scripts/build-pdfjs.mjs) pins the upstream version and commit.
+  if (process.env.PDFJS_VERSION) {
+    const version = process.env.PDFJS_VERSION;
+    console.log("Pinned version: " + version);
+    createStringSource(
+      "version.json",
+      JSON.stringify(
+        {
+          version,
+          build: parseInt(version.split(".").pop(), 10) || 0,
+          commit: process.env.PDFJS_COMMIT || "",
+        },
+        null,
+        2
+      )
+    )
+      .pipe(gulp.dest(BUILD_DIR))
+      .on("end", done);
+    return;
+  }
+
   exec(
     "git log --format=oneline " + config.baseVersion + "..",
     function (err, stdout, stderr) {
@@ -2940,3 +2963,126 @@ gulp.task("externaltest", function (done) {
   });
   done();
 });
+
+// [minerva] The slimmed-down, modern-only `pdfjs-dist` layout that the Minerva
+// app consumes; scripts/build-pdfjs.mjs (in the host repository) runs this task
+// and copies the result to vendor/pdfjs-dist/. Every file is produced exactly
+// as by the corresponding `gulp dist` step, minus the legacy builds, the
+// minified main/sandbox/image-decoder bundles and the scripting sandbox, none
+// of which the app loads, and except that web/pdf_viewer.mjs imports the core
+// build instead of reading a global (see createMinervaComponentsBundle).
+const MINERVA_DIR = BUILD_DIR + "minerva/";
+
+// [minerva] Upstream's components bundle resolves `pdfjs-lib` to web/pdfjs.js,
+// which destructures the whole API from `globalThis.pdfjsLib` when the module
+// evaluates. So web/pdf_viewer.mjs works only if build/pdf.mjs (which sets
+// that global) happened to evaluate first, and nothing in the module graph
+// enforces that: importing the viewer before any value import of the core
+// threw "Cannot destructure property 'AbortException'". Here `pdfjs-lib` is
+// instead an external ES import of the sibling core build, so module
+// evaluation order guarantees the core runs first. A bundler resolves it to
+// the same file as a direct `pdfjs-dist` import, so the core still evaluates
+// once. Upstream's own `components` task is unchanged.
+function createMinervaComponentsBundle(defines) {
+  const componentsFileConfig = createWebpackConfig(defines, {
+    filename: "pdf_viewer.mjs",
+    library: {
+      type: "module",
+    },
+  });
+  // Externals match the raw request, before `resolve.alias` would map
+  // `pdfjs-lib` to web/pdfjs.js; the path is relative to web/pdf_viewer.mjs.
+  componentsFileConfig.externalsType = "module";
+  componentsFileConfig.externals = { "pdfjs-lib": "../build/pdf.mjs" };
+  return gulp
+    .src("./web/pdf_viewer.component.js", { encoding: false })
+    .pipe(webpack2Stream(componentsFileConfig));
+}
+
+function createMinervaTypes(done) {
+  console.log("\n### Generating TypeScript definitions (Minerva)");
+  const outDir = MINERVA_DIR + "types/";
+  // Run the CLIs' JS entry points with the current Node binary, rather than
+  // the `node_modules/.bin` shims, so this works the same way on Windows.
+  const run = (bin, args) =>
+    spawnSync(process.execPath, [bin, ...args], { encoding: "utf8" });
+
+  // Like the "types" task, ignore the exit code of `tsc`: it reports a number
+  // of known (and harmless) errors while still emitting every declaration.
+  const tsc = run("node_modules/typescript/bin/tsc", [
+    "--outDir",
+    outDir,
+    "--project",
+    ".",
+  ]);
+  const alias = run("node_modules/tsc-alias/dist/bin/index.js", [
+    "--outDir",
+    outDir,
+  ]);
+  const missing = ["src/pdf.d.ts", "web/pdf_viewer.component.d.ts"].filter(
+    file => !checkFile(outDir + file)
+  );
+
+  if (alias.status !== 0 || missing.length > 0) {
+    console.log(tsc.stdout, tsc.stderr, alias.stdout, alias.stderr);
+    done(
+      new Error(
+        `Generating the TypeScript definitions failed (tsc-alias exit code: ` +
+          `${alias.status}, missing: ${missing.join(", ") || "none"}).`
+      )
+    );
+    return;
+  }
+  done();
+}
+
+gulp.task(
+  "minerva",
+  gulp.series(
+    createBuildNumber,
+    function createMinerva() {
+      console.log("\n### Creating Minerva distribution");
+      const defines = { ...DEFINES, GENERIC: true };
+      const componentsDefines = { ...defines, COMPONENTS: true };
+
+      fs.rmSync(MINERVA_DIR, { recursive: true, force: true });
+
+      return ordered([
+        packageJson().pipe(gulp.dest(MINERVA_DIR)),
+        gulp.src("LICENSE", { encoding: false }).pipe(gulp.dest(MINERVA_DIR)),
+        createMainBundle(defines).pipe(gulp.dest(MINERVA_DIR + "build")),
+        createWorkerBundle(defines).pipe(gulp.dest(MINERVA_DIR + "build")),
+        createWorkerBundle({ ...defines, MINIFIED: true }).pipe(
+          gulp.dest(MINERVA_DIR + "build")
+        ),
+        createMinervaComponentsBundle(componentsDefines).pipe(
+          gulp.dest(MINERVA_DIR + "web")
+        ),
+        gulp
+          .src(["web/images/*.svg", "web/images/*.gif"], { encoding: false })
+          .pipe(gulp.dest(MINERVA_DIR + "web/images")),
+        preprocessCSS("web/pdf_viewer.css", componentsDefines)
+          .pipe(
+            postcss([
+              postcssDirPseudoClass(),
+              discardCommentsCSS(),
+              postcssNesting(),
+              postcssLightDarkFunction({ preserve: true }),
+              autoprefixer(AUTOPREFIXER_CONFIG),
+            ])
+          )
+          .pipe(gulp.dest(MINERVA_DIR + "web")),
+        gulp
+          .src("external/dist/web/pdf_viewer.d.mts", { encoding: false })
+          .pipe(gulp.dest(MINERVA_DIR + "web")),
+        createCMapBundle().pipe(gulp.dest(MINERVA_DIR + "cmaps")),
+        createICCBundle().pipe(gulp.dest(MINERVA_DIR + "iccs")),
+        createStandardFontBundle().pipe(
+          gulp.dest(MINERVA_DIR + "standard_fonts")
+        ),
+        createWasmBundle().pipe(gulp.dest(MINERVA_DIR + "wasm")),
+      ]);
+    },
+    createMinervaTypes
+  )
+);

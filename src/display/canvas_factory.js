@@ -28,16 +28,23 @@ class BaseCanvasFactory {
     this.#enableHWA = enableHWA;
   }
 
-  create(width, height) {
+  /**
+   * @param {number} width
+   * @param {number} height
+   * @param {boolean} [willReadFrequently] - ([minerva] local option) Overrides,
+   *   for this canvas only, the factory-wide choice derived from `enableHWA`:
+   *   a scratch canvas that is read back with `getImageData` can stay
+   *   CPU-backed while every other canvas is GPU-backed.
+   */
+  create(width, height, willReadFrequently = !this.#enableHWA) {
     if (width <= 0 || height <= 0) {
       throw new Error("Invalid canvas size");
     }
     const canvas = this._createCanvas(width, height);
     return {
       canvas,
-      context: canvas.getContext("2d", {
-        willReadFrequently: !this.#enableHWA,
-      }),
+      // [minerva] Per-canvas `willReadFrequently`, see above.
+      context: canvas.getContext("2d", { willReadFrequently }),
     };
   }
 

@@ -111,6 +111,10 @@
     overflow: hidden;
     width: 100%;
     height: 100%;
+    /* [minerva] A selection dragged from one page's text layer into the next
+       must not paint over the opaque page canvas (WebKit highlights every box in
+       the range); the text layer alone shows the selection. */
+    user-select: none;
 
     canvas {
       position: absolute;
@@ -148,6 +152,12 @@
   border: var(--page-border);
   background-clip: content-box;
   background-color: var(--page-bg-color, rgb(255 255 255));
+  /* [minerva] The inline width/height (setLayerDimensions) is the content size
+     and --page-border sits outside it. Declare it so a host
+     `* { box-sizing: border-box }` reset (e.g. Tailwind Preflight) can't shrink
+     the content box, and the 100%-sized .canvasWrapper with it, by twice the
+     border width under the explicitly sized text and annotation layers. */
+  box-sizing: content-box;
 }
 
 .pdfViewer .dummyPage {

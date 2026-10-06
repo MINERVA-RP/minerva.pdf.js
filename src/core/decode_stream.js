@@ -134,7 +134,16 @@ class DecodeStream extends BaseStream {
       const chunks = [];
       let totalLength = 0;
 
-      for await (const chunk of readable) {
+      // [minerva] Explicit reader loop instead of `for await`: WebKit (and
+      // Chromium < 124) lacks ReadableStream async iteration, so `for await`
+      // threw into the catch below and every stream fell back to the slow JS
+      // decoder. Still inside the `try`, so real decoding errors fall back.
+      const reader = readable.getReader();
+      while (true) {
+        const { value: chunk, done } = await reader.read();
+        if (done) {
+          break;
+        }
         chunks.push(chunk);
         totalLength += chunk.byteLength;
       }
