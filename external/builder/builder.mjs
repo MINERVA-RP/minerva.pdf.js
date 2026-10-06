@@ -52,6 +52,23 @@ function preprocess(inFilename, outFilename, defines) {
       }
     }
 
+    // [minerva] Every "Ignored in MINERVA_EMBED" region (see the "minerva"
+    // gulp task's pdf_viewer_embed.css).
+    if (defines.MINERVA_EMBED) {
+      const startComment = "/* Ignored in MINERVA_EMBED: begin */";
+      const endComment = "/* Ignored in MINERVA_EMBED: end */";
+      let beginIndex;
+      while ((beginIndex = content.indexOf(startComment)) >= 0) {
+        const endIndex = content.indexOf(endComment, beginIndex);
+        if (endIndex < 0) {
+          break;
+        }
+        content =
+          content.substring(0, beginIndex) +
+          content.substring(endIndex + endComment.length);
+      }
+    }
+
     return content.replaceAll(
       /^\s*@import\s+url\(([^)]+)\);\s*$/gm,
       function (all, url) {

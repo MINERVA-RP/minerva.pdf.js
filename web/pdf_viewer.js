@@ -45,6 +45,7 @@ import {
   version,
 } from "pdfjs-lib";
 import {
+  binarySearchFirstItem, // [minerva] See `#getZoomAnchor()`.
   DEFAULT_SCALE,
   DEFAULT_SCALE_DELTA,
   DEFAULT_SCALE_VALUE,
@@ -74,6 +75,7 @@ import { PDFPageView } from "./pdf_page_view.js";
 import { PDFRenderingQueue } from "./pdf_rendering_queue.js";
 import { RenderingStates } from "./renderable_view.js";
 import { SimpleLinkService } from "./pdf_link_service.js";
+import { TextLayerBuilder } from "./text_layer_builder.js"; // [minerva]
 
 const DEFAULT_CACHE_SIZE = 10;
 
@@ -214,6 +216,12 @@ function normalizeFitPadding(value) {
  *   page an `appLayer` element for the embedder's own per-page content, kept
  *   when the pages are zoomed or rotated; see the `enableAppLayer` option of
  *   `PDFPageView`. The default value is `false`.
+ * @property {boolean} [deferHiddenLayers] - ([minerva] local option.) Pages
+ *   pre-rendered while off-screen (see `prerenderPages`) draw only their
+ *   canvas; their text, annotation and structure-tree layers are built once
+ *   they're visible and scrolling has settled (or at once while text is being
+ *   selected). Keeps that DOM work from competing with scrolling. The default
+ *   value is `false`.
  * @property {"auto"|FitPadding|null} [fitPadding] - ([minerva] local option.)
  *   The space, in CSS pixels, that the "page-width", "page-height", "page-fit"
  *   and "auto" zoom values (and "FitR" destinations) leave around the page(s)
@@ -409,6 +417,12 @@ class PDFViewer {
 
   #enableAppLayer = false; // [minerva] See the `enableAppLayer` option.
 
+  #deferHiddenLayers = false; // [minerva] See the `deferHiddenLayers` option.
+
+  // [minerva] The ids of the pages visible at the last `update()`; see
+  // `deferHiddenLayers`.
+  #visibleIds = null;
+
   // [minerva] See the `fitPadding` and `refitOnResize` options.
   #fitPadding = null;
 
@@ -433,6 +447,9 @@ class PDFViewer {
   #pendingScroll = null;
 
   #applyingPendingView = false;
+
+  // [minerva] The scale preview shown by `previewScale()`, see there.
+  #zoomPreview = null;
 
   #resizeObserver = new ResizeObserver(this.#resizeObserverCallback.bind(this));
 
@@ -552,6 +569,7 @@ class PDFViewer {
     this.#lazyPageInitThreshold =
       options.lazyPageInitThreshold ?? AppOptions.get("lazyPageInitThreshold");
     this.#enableAppLayer = options.enableAppLayer === true; // [minerva]
+    this.#deferHiddenLayers = options.deferHiddenLayers === true; // [minerva]
     // [minerva] See the `fitPadding`, `refitOnResize`, `minScale` and
     // `maxScale` options.
     this.#fitPadding = normalizeFitPadding(options.fitPadding);
@@ -815,6 +833,7 @@ class PDFViewer {
       return; // The rotation didn't change.
     }
     this._pagesRotation = rotation;
+    this.#clearZoomPreview(); // [minerva] See `previewScale()`.
 
     const pageNumber = this._currentPageNumber;
 
@@ -878,6 +897,11 @@ class PDFViewer {
       },
       get linkService() {
         return self.linkService;
+      },
+      // [minerva] See the `deferHiddenLayers` option; `true` until the first
+      // `update()`.
+      isPageVisible(id) {
+        return self.#visibleIds?.has(id) ?? true;
       },
     });
   }
@@ -1270,6 +1294,7 @@ class PDFViewer {
             layerProperties: this._layerProperties,
             enableAutoLinking: this.#enableAutoLinking,
             enableAppLayer: this.#enableAppLayer, // [minerva]
+            deferHiddenLayers: this.#deferHiddenLayers, // [minerva]
             minDurationToUpdateCanvas: this.#minDurationToUpdateCanvas,
             commentManager: this.#commentManager,
             abortSignal: this.#abortSignal,
@@ -1537,6 +1562,7 @@ class PDFViewer {
   }
 
   _resetView() {
+    this.#visibleIds = null; // [minerva] See `deferHiddenLayers`.
     this._pages = [];
     this._currentPageNumber = 1;
     this._currentScale = UNKNOWN_SCALE;
@@ -1717,8 +1743,21 @@ class PDFViewer {
   #setScaleUpdatePages(
     newScale,
     newValue,
-    { noScroll = false, preset = false, drawingDelay = -1, origin = null }
+    {
+      noScroll = false,
+      preset = false,
+      drawingDelay = -1,
+      origin = null,
+      anchor = null, // [minerva] See `commitScale()`.
+    }
   ) {
+    // [minerva] Every scale change ends a scale preview (see `previewScale()`).
+    // An `origin` (`updateScale()`) is anchored as `commitScale()`'s is, so
+    // what is under it is read first, while a preview still shows it.
+    if (!anchor && Array.isArray(origin) && !noScroll) {
+      anchor = this.#getZoomAnchor(origin);
+    }
+    this.#clearZoomPreview();
     this._currentScaleValue = newValue.toString();
 
     if (this.#isSameScale(newScale)) {
@@ -1728,6 +1767,10 @@ class PDFViewer {
           scale: newScale,
           presetValue: newValue,
         });
+      }
+      // [minerva] A preview can have moved the pages without scaling them.
+      if (!noScroll) {
+        this.#scrollToZoomAnchor(anchor);
       }
       return;
     }
@@ -1744,16 +1787,28 @@ class PDFViewer {
     });
 
     if (postponeDrawing) {
-      this.#scaleTimeoutId = setTimeout(() => {
+      const redraw = () => {
+        // [minerva] Not while a scale preview is shown (it'd redraw the pages
+        // under it, mid-gesture): see `previewScale()`.
+        if (this.#zoomPreview) {
+          this.#scaleTimeoutId = setTimeout(redraw, drawingDelay);
+          return;
+        }
         this.#scaleTimeoutId = null;
         this.refresh();
-      }, drawingDelay);
+      };
+      this.#scaleTimeoutId = setTimeout(redraw, drawingDelay);
     }
 
-    const previousScale = this._currentScale;
     this._currentScale = newScale;
 
-    if (!noScroll) {
+    // [minerva] With an anchor (`commitScale()`, `updateScale()`'s `origin`),
+    // one scroll keeps what is under it in place (`#scrollToZoomAnchor()`).
+    // Upstream scrolled to the location, then shifted the scroll position by
+    // the `origin`'s offset from `containerTopLeft` (an offset from the
+    // container's `offsetParent`, not the client coordinates `origin` is given
+    // in) times the scale change, as if the gaps between the pages scaled too.
+    if (!noScroll && !this.#scrollToZoomAnchor(anchor)) {
       let page = this._currentPageNumber,
         dest;
       if (
@@ -1774,15 +1829,6 @@ class PDFViewer {
         destArray: dest,
         allowNegativeOffset: true,
       });
-      if (Array.isArray(origin)) {
-        // If the origin of the scaling transform is specified, preserve its
-        // location on screen. If not specified, scaling will fix the top-left
-        // corner of the visible PDF area.
-        const scaleDiff = newScale / previousScale - 1;
-        const [top, left] = this.containerTopLeft;
-        this.container.scrollLeft += (origin[0] - left) * scaleDiff;
-        this.container.scrollTop += (origin[1] - top) * scaleDiff;
-      }
     }
 
     this.eventBus.dispatch("scalechanging", {
@@ -1810,6 +1856,15 @@ class PDFViewer {
     let scale = parseFloat(value);
 
     if (scale > 0) {
+      // [minerva] See `#getNamedScaleLimit()`.
+      const limitValue = this.#getNamedScaleLimit(scale);
+      if (limitValue) {
+        this.#setScale(limitValue, {
+          ...options,
+          containerSize: this.#containerSize,
+        });
+        return;
+      }
       // [minerva] Every numeric scale (the setters, `updateScale()`,
       // destinations) comes through here: see `clampScale()`.
       const clampedScale = this.clampScale(scale);
@@ -1847,7 +1902,8 @@ class PDFViewer {
       }
       // [minerva] See the `fitPadding` option.
       [hPadding, vPadding] = this.#getFitPadding(hPadding, vPadding);
-      // [minerva] `clampScale()` passes the size as of the last resize.
+      // [minerva] `clampScale()` and `#getNamedScaleLimit()` pass the size as
+      // of the last resize.
       const { clientWidth, clientHeight } =
         options.containerSize ?? this.container;
       const pageWidthScale =
@@ -2165,6 +2221,7 @@ class PDFViewer {
     const visible = this._getVisiblePages();
     const visiblePages = visible.views,
       numVisiblePages = visiblePages.length;
+    this.#visibleIds = visible.ids; // [minerva] See `deferHiddenLayers`.
 
     if (numVisiblePages === 0) {
       return;
@@ -2179,6 +2236,20 @@ class PDFViewer {
     for (const view of this.#buffer) {
       if (!visible.ids.has(view.id)) {
         view.updateVisibleArea(null);
+      }
+    }
+    // [minerva] See `deferHiddenLayers`: build the deferred layers of the
+    // visible pages once scrolling has settled (`_scrollUpdate()` re-runs
+    // `update()` 100 ms after the last scroll) and no delayed redraw after a
+    // zoom is pending, or at once while text is selected, so a selection
+    // dragged across pages can extend into them.
+    if (
+      this.#deferHiddenLayers &&
+      ((this.#scrollTimeoutId === null && this.#scaleTimeoutId === null) ||
+        TextLayerBuilder.hasSelection)
+    ) {
+      for (const { view } of visiblePages) {
+        view.renderPendingLayers();
       }
     }
 
@@ -2346,8 +2417,10 @@ class PDFViewer {
   }
 
   forceRendering(currentlyVisiblePages) {
-    if (this.#destroyed || this.#renderingReleased) {
-      return false; // [minerva]
+    // [minerva] Nothing new starts rendering while a scale preview is shown
+    // (see `previewScale()`), as it'd be at the scale being replaced.
+    if (this.#destroyed || this.#renderingReleased || this.#zoomPreview) {
+      return false;
     }
     const visiblePages = currentlyVisiblePages || this._getVisiblePages();
     // [minerva] Before the queue picks a page from the window, see
@@ -2529,6 +2602,8 @@ class PDFViewer {
 
   _updateScrollMode(pageNumber = null) {
     this.#fitPaddingCache = null; // [minerva] See `#getFitPadding()`.
+    // [minerva] See `previewScale()`; also for `_resetView()` (the document).
+    this.#clearZoomPreview();
     const scrollMode = this._scrollMode,
       viewer = this.viewer;
 
@@ -2595,6 +2670,7 @@ class PDFViewer {
 
   _updateSpreadMode(pageNumber = null) {
     this.#fitPaddingCache = null; // [minerva] See `#getFitPadding()`.
+    this.#clearZoomPreview(); // [minerva] See `previewScale()`.
     if (!this.pdfDocument) {
       return;
     }
@@ -3297,6 +3373,34 @@ class PDFViewer {
   }
 
   /**
+   * [minerva] The named `minScale` or `maxScale` (e.g. "page-width") that a
+   * numeric `scale` reaches or passes, if any. `#setScale()` then sets that
+   * named zoom value instead (at the same scale), so that the view stays
+   * fitted: with `refitOnResize`, after a rotation, a scroll or spread mode
+   * change, and for the next limit. Otherwise zooming out to a "page-width"
+   * floor (even a no-op zoom out there) silently replaced "page-width" by the
+   * number, and the page then kept that size in a wider container, below the
+   * new floor.
+   * @param {number} scale
+   * @returns {string|null}
+   */
+  #getNamedScaleLimit(scale) {
+    const clampedScale = this.clampScale(scale);
+    for (const limit of [this.minScale, this.maxScale]) {
+      if (typeof limit !== "string" || parseFloat(limit) > 0) {
+        continue;
+      }
+      const limitScale = this.#computePresetScale(limit, this.#containerSize);
+      // Within rounding of the limit: a gesture's target clamped by the
+      // embedder (see `clampScale()`) is set again here.
+      if (limitScale > 0 && Math.abs(clampedScale - limitScale) < 1e-9) {
+        return limit;
+      }
+    }
+    return null;
+  }
+
+  /**
    * [minerva] The scale for the named zoom value `value`, as `#setScale()`
    * computes it, without setting it.
    * @param {string} value
@@ -3519,6 +3623,12 @@ class PDFViewer {
       this.#applyPendingView();
       return;
     }
+    // Not in the middle of a scale preview (see `previewScale()`): its commit
+    // sets a new scale anyway, and `cancelScalePreview()` refits.
+    if (this.#zoomPreview) {
+      this.#zoomPreview.refit = true;
+      return;
+    }
     const scaleValue = this._currentScaleValue;
     if (
       !this.#refitOnResize ||
@@ -3560,6 +3670,337 @@ class PDFViewer {
     this.#pendingScaleValue = null;
     this.#pendingScroll = null;
     this.#fitPaddingCache = null;
+  }
+
+  /**
+   * @typedef {Object} ScalePreviewOptions
+   * @property {Array<number>} [origin] - The point to zoom around, in client
+   *   coordinates (`[clientX, clientY]`, e.g. a pinch's midpoint or the mouse
+   *   pointer): what is under it stays there. The default value is the centre
+   *   of the container.
+   */
+
+  /**
+   * [minerva] Shows the pages at `scale` without setting it: a CSS transform of
+   * the `viewer` element, which the compositor applies to the pages as they're
+   * rendered now, with no layout, no re-rendering and no layer updates, so that
+   * it can follow every event of a pinch or of a wheel zoom. Each call scales
+   * from the current scale (the latest call wins) around its `origin`, which
+   * can move between calls (what is under the new origin stays in place).
+   * `commitScale()` then sets the scale, keeping what the preview shows under
+   * its origin in place, in the same task (so no frame shows the pages
+   * unscaled in between); `cancelScalePreview()`, or any change of the scale,
+   * rotation, scroll or spread mode, or document, removes the preview.
+   *
+   * No new rendering starts while a preview is shown (the queue picks up again
+   * once it's committed or cancelled): it'd be at the scale being replaced, and
+   * thrown away. So pages that a preview scaled down brings into view stay
+   * blank, unless they're already rendered (see the `prerenderPages` option).
+   * A redraw postponed by a `drawingDelay` is postponed further.
+   *
+   * @param {number} scale - The scale to show, limited by `clampScale()`.
+   * @param {ScalePreviewOptions} [options]
+   */
+  previewScale(scale, { origin = null } = {}) {
+    const baseScale = this._currentScale;
+    if (
+      this.#destroyed ||
+      !this.pdfDocument ||
+      !(scale > 0) ||
+      !(baseScale > 0) ||
+      this.isInPresentationMode ||
+      this.isChangingPresentationMode
+    ) {
+      return;
+    }
+    const k = this.clampScale(scale) / baseScale;
+    const { viewer } = this;
+    let preview = this.#zoomPreview;
+    if (!preview) {
+      preview = this.#zoomPreview = {
+        baseScale,
+        k: 1,
+        tx: 0,
+        ty: 0,
+        origin: null,
+        refit: false,
+      };
+      viewer.style.transformOrigin = "0 0";
+      viewer.style.willChange = "transform";
+    }
+    const [x, y] = origin ?? this.#getContainerCentre();
+    // The transform is `translate(tx, ty) scale(k)` around the viewer's
+    // top-left corner, so a point at `p` from where the viewer is laid out is
+    // shown at `p * k + t`. Where it's laid out is read each time rather than
+    // once, which follows a scroll during the preview, and is cheap: only the
+    // transform changed since the last layout, which needs no layout.
+    const rect = viewer.getBoundingClientRect();
+    const px = x - (rect.left - preview.tx),
+      py = y - (rect.top - preview.ty);
+    // Keep what is under the origin in place: `p * k + t` is unchanged there.
+    const dk = k / preview.k;
+    preview.tx = px - dk * (px - preview.tx);
+    preview.ty = py - dk * (py - preview.ty);
+    preview.k = k;
+    preview.origin = [x, y];
+    viewer.style.transform = `translate(${preview.tx}px, ${preview.ty}px) scale(${k})`;
+  }
+
+  /**
+   * @typedef {Object} CommitScaleOptions
+   * @property {Array<number>} [origin] - The point to zoom around, in client
+   *   coordinates (`[clientX, clientY]`): what is under it (in the preview, if
+   *   one is shown) stays there. The default value is the last `origin` given
+   *   to `previewScale()` if a preview is shown, else none: then, as with the
+   *   `currentScale` setter, the top-left corner of the view stays in place.
+   * @property {number} [drawingDelay] - As for `updateScale()`: if 0 to 999,
+   *   the pages are only CSS-scaled until that many milliseconds later (and,
+   *   while a preview is shown, until it isn't). The default value is `-1`,
+   *   i.e. the pages are redrawn at once.
+   */
+
+  /**
+   * [minerva] Sets the scale, as the `currentScale` setter does (limited by
+   * `clampScale()`), keeping what is under `origin` in place, and removes the
+   * preview of `previewScale()`, if any, in the same task.
+   *
+   * It's made for the end of a zoom gesture: what is under `origin` is found
+   * with a binary search among the pages, so it only reads the layout of a few
+   * pages, however long the document, and once the pages are resized one
+   * layout read and one scroll put it back under `origin`. Upstream's
+   * `updateScale()` scrolled to the current location (`scrollIntoView()`
+   * walks the `offsetParent`s, forcing the layout of the resized pages) and
+   * then shifted that, as if the gaps between the pages were scaled too.
+   *
+   * @param {number} [scale] - The default value is the previewed scale if a
+   *   preview is shown, else the current scale.
+   * @param {CommitScaleOptions} [options]
+   */
+  commitScale(scale = null, { origin = null, drawingDelay = -1 } = {}) {
+    const preview = this.#zoomPreview;
+    scale ??= preview ? preview.baseScale * preview.k : this._currentScale;
+    if (this.#destroyed || !this.pdfDocument || !(scale > 0)) {
+      this.cancelScalePreview();
+      return;
+    }
+    origin ??= preview?.origin ?? null;
+    // Read while the preview still shows what is under the origin.
+    const anchor = origin ? this.#getZoomAnchor(origin) : null;
+    // Unchanged, a named zoom value (e.g. "page-width") stays named, so that
+    // `refitOnResize` keeps following it (and fits a resize during the
+    // preview).
+    const scaleValue = this._currentScaleValue;
+    if (this.#isSameScale(scale) && scaleValue && isNaN(scaleValue)) {
+      scale = scaleValue;
+    }
+    const previousScale = this._currentScale;
+    this.#setScale(scale, { noScroll: false, drawingDelay, anchor });
+    // `#setScale()` can leave the scale alone (no page, or no layout to fit
+    // in), without removing the preview.
+    this.#clearZoomPreview();
+    // Only a scale change updates the view (and resumes rendering).
+    if (this._currentScale === previousScale && this.defaultRenderingQueue) {
+      this.update();
+    }
+  }
+
+  /**
+   * [minerva] Removes the preview of `previewScale()`, if any, without setting
+   * the scale.
+   */
+  cancelScalePreview() {
+    const preview = this.#zoomPreview;
+    if (!preview) {
+      return;
+    }
+    this.#clearZoomPreview();
+    if (this.#destroyed || !this.pdfDocument) {
+      return;
+    }
+    if (preview.refit) {
+      this.#scheduleResizeWork(/* throttle = */ false);
+    }
+    // Rendering was paused, see `previewScale()`.
+    if (this.defaultRenderingQueue) {
+      this.update();
+    }
+  }
+
+  /**
+   * [minerva] Whether a preview of `previewScale()` is shown.
+   * @type {boolean}
+   */
+  get isScalePreviewActive() {
+    return !!this.#zoomPreview;
+  }
+
+  /**
+   * [minerva] Removes the transform of `previewScale()`, if any.
+   */
+  #clearZoomPreview() {
+    if (!this.#zoomPreview) {
+      return;
+    }
+    this.#zoomPreview = null;
+    const { style } = this.viewer;
+    style.transform = "";
+    style.transformOrigin = "";
+    style.willChange = "";
+  }
+
+  /**
+   * [minerva] The centre of the container, in client coordinates.
+   * @returns {Array<number>}
+   */
+  #getContainerCentre() {
+    const { left, top, width, height } = this.container.getBoundingClientRect();
+    return [left + width / 2, top + height / 2];
+  }
+
+  /**
+   * [minerva] What is under the client point `origin` (see `commitScale()`):
+   * the page there, or else the nearest one, the point's position on it as
+   * fractions of its content box (the page borders don't scale), and how far
+   * outside of the content box it is, in client pixels (e.g. in the gap between
+   * two pages, which doesn't scale either: then the nearest edge of the
+   * nearest page stays in place). Read from client rects, so that a preview's
+   * transform counts. The page is found with a binary search, as in
+   * `getVisibleElements()`, and its neighbours: the point can be in the gap
+   * before it, or, with several pages in a row (spreads, wrapped scrolling), on
+   * another page of its row or of the row before.
+   * @param {Array<number>} origin
+   * @returns {Object|null}
+   */
+  #getZoomAnchor([x, y]) {
+    const views =
+      this._scrollMode === ScrollMode.PAGE
+        ? this.#scrollModePageState.pages
+        : this._pages;
+    const numViews = views.length;
+    if (numViews === 0 || !Number.isFinite(x) || !Number.isFinite(y)) {
+      return null;
+    }
+    const rects = new Map();
+    const rectOf = view => {
+      let rect = rects.get(view);
+      if (!rect) {
+        rect = view.div.getBoundingClientRect();
+        rects.set(view, rect);
+      }
+      return rect;
+    };
+    const horizontal = this._scrollMode === ScrollMode.HORIZONTAL,
+      rtl = horizontal && this._isContainerRtl;
+    // The first page that ends after the point: rows of pages top to bottom,
+    // or pages left to right (right to left in RTL).
+    const index = Math.min(
+      binarySearchFirstItem(views, view => {
+        const rect = rectOf(view);
+        if (!horizontal) {
+          return rect.bottom > y;
+        }
+        return rtl ? rect.left < x : rect.right > x;
+      }),
+      numViews - 1
+    );
+
+    let anchorView = null,
+      minDistance = Infinity;
+    const consider = i => {
+      const rect = rectOf(views[i]);
+      const distance = Math.hypot(
+        Math.max(rect.left - x, 0, x - rect.right),
+        Math.max(rect.top - y, 0, y - rect.bottom)
+      );
+      if (distance < minDistance) {
+        anchorView = views[i];
+        minDistance = distance;
+      }
+      return rect;
+    };
+    if (horizontal) {
+      for (let i = Math.max(index - 1, 0); i <= index; i++) {
+        consider(i);
+      }
+    } else {
+      const { top, bottom } = consider(index);
+      // The rest of its row (the pages of a row are centred vertically)...
+      for (let i = index + 1; i < numViews; i++) {
+        if (rectOf(views[i]).top >= bottom) {
+          break;
+        }
+        consider(i);
+      }
+      // ... and, before it, the rest of its row then the row before.
+      let rowTop = top,
+        rows = 0;
+      for (let i = index - 1; i >= 0; i--) {
+        if (rectOf(views[i]).bottom <= rowTop) {
+          if (++rows > 1) {
+            break;
+          }
+          rowTop = Infinity;
+        }
+        rowTop = Math.min(rowTop, consider(i).top);
+      }
+    }
+
+    const { div } = anchorView;
+    const rect = rectOf(anchorView);
+    // A preview's scale: the client rect is transformed, the client sizes
+    // aren't.
+    const k = div.offsetWidth > 0 ? rect.width / div.offsetWidth : 1;
+    const left = rect.left + div.clientLeft * k,
+      top = rect.top + div.clientTop * k,
+      width = div.clientWidth * k,
+      height = div.clientHeight * k;
+    const fx = width > 0 ? MathClamp((x - left) / width, 0, 1) : 0,
+      fy = height > 0 ? MathClamp((y - top) / height, 0, 1) : 0;
+    return {
+      view: anchorView,
+      x,
+      y,
+      fx,
+      fy,
+      dx: x - (left + fx * width),
+      dy: y - (top + fy * height),
+    };
+  }
+
+  /**
+   * [minerva] Once the scale has changed, scrolls `anchor` (from
+   * `#getZoomAnchor()`, before the change) back under the client point it was
+   * read at, with one layout read (the resized pages need one anyway) and one
+   * scroll.
+   * @param {Object|null} anchor
+   * @returns {boolean} Whether it scrolled: not without an anchor, in
+   *   presentation mode, or if its page isn't shown any more.
+   */
+  #scrollToZoomAnchor(anchor) {
+    if (
+      !anchor ||
+      this.isInPresentationMode ||
+      this.isChangingPresentationMode
+    ) {
+      return false;
+    }
+    const { div } = anchor.view;
+    if (!div.isConnected || !this.viewer.contains(div)) {
+      return false;
+    }
+    const rect = div.getBoundingClientRect();
+    // As in `#getZoomAnchor()` (here only a transformed ancestor's scale).
+    const k = div.offsetWidth > 0 ? rect.width / div.offsetWidth : 1;
+    const x =
+      rect.left +
+      (div.clientLeft + anchor.fx * div.clientWidth) * k +
+      anchor.dx;
+    const y =
+      rect.top + (div.clientTop + anchor.fy * div.clientHeight) * k + anchor.dy;
+    const { container } = this;
+    container.scrollLeft += (x - anchor.x) / k;
+    container.scrollTop += (y - anchor.y) / k;
+    return true;
   }
 }
 

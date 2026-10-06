@@ -126,6 +126,12 @@ import { XfaLayerBuilder } from "./xfa_layer_builder.js";
  *   is evicted from the page cache, destroyed or given a new `pdfPage`). The
  *   "applayercreated" and "applayerremoved" events, with `{ source,
  *   pageNumber, div }`, report both. The default value is `false`.
+ * @property {boolean} [deferHiddenLayers] - ([minerva] local option.) When the
+ *   page finishes rendering while it isn't visible (i.e. it was pre-rendered
+ *   ahead of scrolling), draw only its canvas and build the text, annotation
+ *   and structure-tree layers (and auto-links) once it is visible, via
+ *   `renderPendingLayers()`. Requires `layerProperties.isPageVisible`, which
+ *   `PDFViewer` provides. The default value is `false`.
  */
 
 const DEFAULT_LAYER_PROPERTIES =
@@ -165,6 +171,10 @@ class PDFPageView extends BasePDFPageView {
   #enableAutoLinking = true;
 
   #enableAppLayer = false; // [minerva]
+
+  #deferHiddenLayers = false; // [minerva]
+
+  #layersPending = false; // [minerva] See `deferHiddenLayers`.
 
   #hasRestrictedScaling = false;
 
@@ -228,6 +238,7 @@ class PDFPageView extends BasePDFPageView {
       options.capCanvasAreaFactor ?? AppOptions.get("capCanvasAreaFactor");
     this.#enableAutoLinking = options.enableAutoLinking !== false;
     this.#enableAppLayer = options.enableAppLayer === true; // [minerva]
+    this.#deferHiddenLayers = options.deferHiddenLayers === true; // [minerva]
     this.#commentManager = options.commentManager || null;
 
     this.l10n = options.l10n;
@@ -327,6 +338,7 @@ class PDFPageView extends BasePDFPageView {
       capCanvasAreaFactor: this.capCanvasAreaFactor,
       enableAutoLinking: this.#enableAutoLinking,
       enableAppLayer: this.#enableAppLayer, // [minerva]
+      deferHiddenLayers: this.#deferHiddenLayers, // [minerva]
       commentManager: this.#commentManager,
       l10n: this.l10n,
     });
@@ -652,6 +664,7 @@ class PDFPageView extends BasePDFPageView {
     hideKeptTextLayer = hideKeptLayers, // [minerva] See `update()`.
   } = {}) {
     const keepPdfBugGroups = this.pdfPage?._pdfBug ?? false;
+    this.#layersPending = false; // [minerva] See `deferHiddenLayers`.
 
     this.cancelRendering({
       keepAnnotationLayer,
@@ -862,7 +875,13 @@ class PDFPageView extends BasePDFPageView {
           redrawAnnotationEditorLayer: true,
           redrawXfaLayer: true,
           redrawTextLayer: !postponeDrawing,
-          hideTextLayer: postponeDrawing,
+          // [minerva] As in the `reset()` call below: a text layer in use stays
+          // visible until the page is redrawn (its size follows the
+          // `--scale-factor`), so a `drawingDelay` (e.g. a `refitOnResize`
+          // refit) neither collapses a selection in it nor makes its find
+          // highlights flicker.
+          hideTextLayer:
+            postponeDrawing && (rotationChanged || !this.textLayer?.isInUse()),
         });
 
         // The "pagerendered"-event will be dispatched once the actual
@@ -1102,7 +1121,7 @@ class PDFPageView extends BasePDFPageView {
       console.error("Must be in new state before drawing");
       this.reset(); // Ensure that we reset all state to prevent issues.
     }
-    const { div, l10n, pdfPage, viewport } = this;
+    const { div, pdfPage, viewport } = this;
 
     if (!pdfPage) {
       this.renderingState = RenderingStates.FINISHED;
@@ -1248,49 +1267,18 @@ class PDFPageView extends BasePDFPageView {
         // The rendering has been cancelled.
         return;
       }
-      this.structTreeLayer ||= new StructTreeLayerBuilder(
-        pdfPage,
-        viewport.rawDims
-      );
-
-      const textLayerPromise = this.#renderTextLayer();
-
-      if (this.annotationLayer) {
-        await this.#renderAnnotationLayer();
-
-        if (this.#enableAutoLinking && this.annotationLayer && this.textLayer) {
-          await this.#injectLinkAnnotations(textLayerPromise);
-        }
-      }
-
-      const { annotationEditorUIManager } = this.#layerProperties;
-
-      if (!annotationEditorUIManager) {
+      // [minerva] A pre-rendered page that isn't visible only needs its
+      // canvas for now; its layers (thousands of text spans, links, the
+      // structure tree, auto-linking) are built once it's scrolled into view,
+      // so they don't compete with scrolling. See `deferHiddenLayers`.
+      if (
+        this.#deferHiddenLayers &&
+        this.#layerProperties.isPageVisible?.(this.id) === false
+      ) {
+        this.#layersPending = true;
         return;
       }
-      this.drawLayer ||= new DrawLayerBuilder();
-      await this.#renderDrawLayer();
-      this.drawLayer.setParent(canvasWrapper);
-
-      if (
-        this.annotationLayer ||
-        this.#annotationMode === AnnotationMode.DISABLE
-      ) {
-        this.annotationEditorLayer ||= new AnnotationEditorLayerBuilder({
-          uiManager: annotationEditorUIManager,
-          pageIndex: this.id - 1,
-          l10n,
-          structTreeLayer: this.structTreeLayer,
-          accessibilityManager: this._accessibilityManager,
-          annotationLayer: this.annotationLayer?.annotationLayer,
-          textLayer: this.textLayer,
-          drawLayer: this.drawLayer.getDrawLayer(),
-          onAppend: annotationEditorLayerDiv => {
-            this.#addLayer(annotationEditorLayerDiv, "annotationEditorLayer");
-          },
-        });
-        this.#renderAnnotationEditorLayer();
-      }
+      await this.#renderLayers();
     });
 
     if (pdfPage.isPureXfa) {
@@ -1311,6 +1299,81 @@ class PDFPageView extends BasePDFPageView {
     this.dispatchPageRender();
 
     return resultPromise;
+  }
+
+  /**
+   * [minerva] Whether layers were deferred by `deferHiddenLayers` and not yet
+   * built.
+   * @type {boolean}
+   */
+  get hasPendingLayers() {
+    return this.#layersPending;
+  }
+
+  /**
+   * [minerva] Build the layers deferred by `deferHiddenLayers`, if any (once
+   * the page is visible).
+   */
+  renderPendingLayers() {
+    if (
+      !this.#layersPending ||
+      this.renderingState !== RenderingStates.FINISHED
+    ) {
+      return;
+    }
+    this.#layersPending = false;
+    this.#renderLayers();
+  }
+
+  // [minerva] The part of `draw()` that runs once the canvas is rendered,
+  // moved here unchanged (bar reading `pdfPage`, `viewport`, `l10n` and the
+  // canvas wrapper from `this`) so `deferHiddenLayers` can postpone it.
+  async #renderLayers() {
+    const { l10n, pdfPage, viewport } = this;
+    const canvasWrapper = this._ensureCanvasWrapper();
+    this.structTreeLayer ||= new StructTreeLayerBuilder(
+      pdfPage,
+      viewport.rawDims
+    );
+
+    const textLayerPromise = this.#renderTextLayer();
+
+    if (this.annotationLayer) {
+      await this.#renderAnnotationLayer();
+
+      if (this.#enableAutoLinking && this.annotationLayer && this.textLayer) {
+        await this.#injectLinkAnnotations(textLayerPromise);
+      }
+    }
+
+    const { annotationEditorUIManager } = this.#layerProperties;
+
+    if (!annotationEditorUIManager) {
+      return;
+    }
+    this.drawLayer ||= new DrawLayerBuilder();
+    await this.#renderDrawLayer();
+    this.drawLayer.setParent(canvasWrapper);
+
+    if (
+      this.annotationLayer ||
+      this.#annotationMode === AnnotationMode.DISABLE
+    ) {
+      this.annotationEditorLayer ||= new AnnotationEditorLayerBuilder({
+        uiManager: annotationEditorUIManager,
+        pageIndex: this.id - 1,
+        l10n,
+        structTreeLayer: this.structTreeLayer,
+        accessibilityManager: this._accessibilityManager,
+        annotationLayer: this.annotationLayer?.annotationLayer,
+        textLayer: this.textLayer,
+        drawLayer: this.drawLayer.getDrawLayer(),
+        onAppend: annotationEditorLayerDiv => {
+          this.#addLayer(annotationEditorLayerDiv, "annotationEditorLayer");
+        },
+      });
+      this.#renderAnnotationEditorLayer();
+    }
   }
 
   /**

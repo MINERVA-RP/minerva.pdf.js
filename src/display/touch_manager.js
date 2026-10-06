@@ -15,6 +15,37 @@
 
 import { OutputScale, stopEvent } from "./display_utils.js";
 
+// [minerva] Typed, so that the generated declarations accept the callbacks.
+/**
+ * @typedef {Object} TouchManagerOptions
+ * @property {HTMLElement|Window} container - The element whose two-finger
+ *   touches are pinches.
+ * @property {function(): boolean} [isPinchingDisabled] - While it returns
+ *   `true`, touches are ignored.
+ * @property {function(): boolean} [isPinchingStopped] - While it returns
+ *   `true`, two-finger touches are swallowed but don't pinch.
+ * @property {function(): void} [onPinchStart] - Called when a second finger
+ *   touches the container.
+ * @property {function(Array<number>, number, number, Array<number>): void}
+ *   [onPinching] - Called as the fingers move, with the midpoint between them
+ *   in screen coordinates, the previous and the current distance between them
+ *   (their ratio is the zoom factor since the previous call), and ([minerva])
+ *   the midpoint in client coordinates (`[clientX, clientY]`, the point to
+ *   zoom around).
+ * @property {function(): void} [onPinchEnd] - Called when fewer than two
+ *   fingers are left (or, [minerva], when a new touch starts after the end of
+ *   a pinch was lost).
+ * @property {AbortSignal} [signal] - Removes the listeners when aborted, as
+ *   `destroy()` does. ([minerva] Optional: upstream threw without it.)
+ * @property {boolean} [allowTwoFingerPan] - ([minerva] local option.) Leave
+ *   two-finger touches to the browser until they're a pinch (past the
+ *   threshold), so that it can scroll with them: they're only cancelled from
+ *   then on, as far as they still can be (once the browser scrolls, its touch
+ *   moves can't be). Only for a page whose own pinch-zoom is off anyway (e.g.
+ *   `user-scalable=no`, honoured on mobile), as the browser may start one
+ *   too. The default value is `false`: every two-finger touch is cancelled.
+ */
+
 class TouchManager {
   #container;
 
@@ -40,6 +71,11 @@ class TouchManager {
 
   #touchMoveAC = null;
 
+  #allowTwoFingerPan = false; // [minerva] See the `allowTwoFingerPan` option.
+
+  /**
+   * @param {TouchManagerOptions} options
+   */
   constructor({
     container,
     isPinchingDisabled = null,
@@ -48,6 +84,7 @@ class TouchManager {
     onPinching = null,
     onPinchEnd = null,
     signal,
+    allowTwoFingerPan = false, // [minerva]
   }) {
     this.#container = container;
     this.#isPinchingStopped = isPinchingStopped;
@@ -55,8 +92,12 @@ class TouchManager {
     this.#onPinchStart = onPinchStart;
     this.#onPinching = onPinching;
     this.#onPinchEnd = onPinchEnd;
+    this.#allowTwoFingerPan = allowTwoFingerPan === true; // [minerva]
     this.#touchManagerAC = new AbortController();
-    this.#signal = AbortSignal.any([signal, this.#touchManagerAC.signal]);
+    // [minerva] `signal` is optional (`AbortSignal.any()` rejects `undefined`).
+    this.#signal = AbortSignal.any(
+      [signal, this.#touchManagerAC.signal].filter(Boolean)
+    );
 
     container.addEventListener("touchstart", this.#onTouchStart.bind(this), {
       passive: false,
@@ -79,6 +120,19 @@ class TouchManager {
   }
 
   #onTouchStart(evt) {
+    // [minerva] A pinch still open while a single finger touches down lost its
+    // end: the touch events of a touch go to its target even once that's
+    // removed from the document, where they no longer bubble up to the
+    // container (e.g. a node replaced while the pages were zoomed). End it now,
+    // or the listeners below would keep swallowing every pointer event in the
+    // container until another pinch ended (see also #19793).
+    if (this.#touchMoveAC && evt.touches.length === 1) {
+      this.#touchMoveAC.abort();
+      this.#touchMoveAC = null;
+      this.#touchInfo = null;
+      this.#isPinching = false;
+      this.#onPinchEnd?.();
+    }
     if (this.#isPinchingDisabled?.()) {
       return;
     }
@@ -140,7 +194,12 @@ class TouchManager {
       this.#onPinchStart?.();
     }
 
-    stopEvent(evt);
+    // [minerva] See the `allowTwoFingerPan` option: not cancelled then.
+    if (this.#allowTwoFingerPan) {
+      evt.stopPropagation();
+    } else {
+      stopEvent(evt);
+    }
 
     if (evt.touches.length !== 2 || this.#isPinchingStopped?.()) {
       this.#touchInfo = null;
@@ -164,7 +223,13 @@ class TouchManager {
       return;
     }
 
-    stopEvent(evt);
+    // [minerva] See the `allowTwoFingerPan` option: cancelled below, once it's
+    // a pinch.
+    if (this.#allowTwoFingerPan) {
+      evt.stopPropagation();
+    } else {
+      stopEvent(evt);
+    }
 
     let [touch0, touch1] = evt.touches;
     if (touch0.identifier > touch1.identifier) {
@@ -189,9 +254,16 @@ class TouchManager {
     const pDistance = Math.hypot(prevGapX, prevGapY) || 1;
     if (
       !this.#isPinching &&
-      Math.abs(pDistance - distance) <= TouchManager.MIN_TOUCH_DISTANCE_TO_PINCH
+      // [minerva] The instance getter: upstream read an (undefined) static
+      // property, so the threshold never applied.
+      Math.abs(pDistance - distance) <= this.MIN_TOUCH_DISTANCE_TO_PINCH
     ) {
       return;
+    }
+    // [minerva] See the `allowTwoFingerPan` option. (Cancelling a move that
+    // can't be, once the browser scrolls, only logs a warning in Chrome.)
+    if (this.#allowTwoFingerPan && evt.cancelable) {
+      evt.preventDefault();
     }
 
     touchInfo.touch0X = screen0X;
@@ -208,7 +280,13 @@ class TouchManager {
     }
 
     const origin = [(screen0X + screen1X) / 2, (screen0Y + screen1Y) / 2];
-    this.#onPinching?.(origin, pDistance, distance);
+    // [minerva] Also in client coordinates: the screen ones only match the
+    // page's in a window at the top-left of the screen (and unzoomed).
+    const clientOrigin = [
+      (touch0.clientX + touch1.clientX) / 2,
+      (touch0.clientY + touch1.clientY) / 2,
+    ];
+    this.#onPinching?.(origin, pDistance, distance, clientOrigin);
   }
 
   #onTouchEnd(evt) {
@@ -225,7 +303,13 @@ class TouchManager {
     if (!this.#touchInfo) {
       return;
     }
-    stopEvent(evt);
+    // [minerva] Not cancelled in vain: once the browser scrolls (see the
+    // `allowTwoFingerPan` option), it can't be, and Chrome logs a warning.
+    if (evt.cancelable) {
+      stopEvent(evt);
+    } else {
+      evt.stopPropagation();
+    }
     this.#touchInfo = null;
     this.#isPinching = false;
   }

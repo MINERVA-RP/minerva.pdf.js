@@ -12,17 +12,24 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
+/* [minerva] The "MINERVA_EMBED" regions are left out of the slimmer
+   pdf_viewer_embed.css the app imports (see the gulpfile's "minerva" task):
+   the stock viewer's UI and the annotation editor, which it never shows. */
+/* Ignored in MINERVA_EMBED: begin */
 @import url(message_bar.css);
 @import url(dialog.css);
+/* Ignored in MINERVA_EMBED: end */
 @import url(text_layer_builder.css);
 @import url(annotation_layer_builder.css);
 @import url(xfa_layer_builder.css);
 /* Ignored in GECKOVIEW: begin */
+/* Ignored in MINERVA_EMBED: begin */
 @import url(annotation_editor_layer_builder.css);
 @import url(menu.css);
 @import url(tree.css);
 @import url(views_manager.css);
 @import url(sidebar.css);
+/* Ignored in MINERVA_EMBED: end */
 /* Ignored in GECKOVIEW: end */
 
 :root {

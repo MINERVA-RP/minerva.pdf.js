@@ -3072,6 +3072,23 @@ gulp.task(
             ])
           )
           .pipe(gulp.dest(MINERVA_DIR + "web")),
+        // [minerva] The same stylesheet without the stock viewer's UI and the
+        // annotation editor (the "MINERVA_EMBED" regions of pdf_viewer.css).
+        preprocessCSS("web/pdf_viewer.css", {
+          ...componentsDefines,
+          MINERVA_EMBED: true,
+        })
+          .pipe(
+            postcss([
+              postcssDirPseudoClass(),
+              discardCommentsCSS(),
+              postcssNesting(),
+              postcssLightDarkFunction({ preserve: true }),
+              autoprefixer(AUTOPREFIXER_CONFIG),
+            ])
+          )
+          .pipe(rename("pdf_viewer_embed.css"))
+          .pipe(gulp.dest(MINERVA_DIR + "web")),
         gulp
           .src("external/dist/web/pdf_viewer.d.mts", { encoding: false })
           .pipe(gulp.dest(MINERVA_DIR + "web")),

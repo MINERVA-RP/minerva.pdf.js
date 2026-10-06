@@ -186,6 +186,15 @@ class TextLayerBuilder {
   }
 
   /**
+   * [minerva] Whether the user has (non-collapsed) text selected in any text
+   * layer. Reads no layout (tracked by the "selectionchange" listener).
+   * @type {boolean}
+   */
+  static get hasSelection() {
+    return !!this.#selectedTextLayers?.size;
+  }
+
+  /**
    * [minerva] Whether the layer shows something that hiding it, even briefly,
    * would lose or make flicker: (part of) the user's text selection, or find
    * highlights. Reads no layout (the selection is tracked by the
