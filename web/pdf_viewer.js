@@ -3776,6 +3776,11 @@ class PDFViewer {
    * unscaled in between); `cancelScalePreview()`, or any change of the scale,
    * rotation, scroll or spread mode, or document, removes the preview.
    *
+   * In the vertical scroll mode without spreads, the preview only shows the
+   * pages where they can be once the scale is set (see `#limitZoomPreview()`):
+   * the document's ends don't come away from the container's, and pages
+   * narrower than it are centred. What is under the origin moves, if need be.
+   *
    * No new rendering starts while a preview is shown (the queue picks up again
    * once it's committed or cancelled): it'd be at the scale being replaced, and
    * thrown away. So pages that a preview scaled down brings into view stay
@@ -3808,6 +3813,8 @@ class PDFViewer {
         ty: 0,
         origin: null,
         refit: false,
+        // Read before there's a transform, see `#limitZoomPreview()`.
+        limits: this.#getZoomPreviewLimits(),
       };
       viewer.style.transformOrigin = "0 0";
       viewer.style.willChange = "transform";
@@ -3819,15 +3826,99 @@ class PDFViewer {
     // once, which follows a scroll during the preview, and is cheap: only the
     // transform changed since the last layout, which needs no layout.
     const rect = viewer.getBoundingClientRect();
-    const px = x - (rect.left - preview.tx),
-      py = y - (rect.top - preview.ty);
+    const left = rect.left - preview.tx,
+      top = rect.top - preview.ty;
+    const px = x - left,
+      py = y - top;
     // Keep what is under the origin in place: `p * k + t` is unchanged there.
     const dk = k / preview.k;
     preview.tx = px - dk * (px - preview.tx);
     preview.ty = py - dk * (py - preview.ty);
+    // The client rect is scaled by the current transform, the layout isn't.
+    this.#limitZoomPreview(preview, k, {
+      left,
+      top,
+      width: rect.width / preview.k,
+      height: rect.height / preview.k,
+    });
     preview.k = k;
     preview.origin = [x, y];
     viewer.style.transform = `translate(${preview.tx}px, ${preview.ty}px) scale(${k})`;
+  }
+
+  /**
+   * [minerva] What `#limitZoomPreview()` needs that a transform doesn't change,
+   * read as a preview starts: the border-box width of the widest page (one
+   * layout read, of a layout that's up to date), and the container's
+   * direction. `null` (no limits) outside of the vertical scroll mode without
+   * spreads, where a page is the only one in its row, centred in the viewer.
+   * @returns {Object|null}
+   */
+  #getZoomPreviewLimits() {
+    if (
+      this._scrollMode !== ScrollMode.VERTICAL ||
+      this._spreadMode !== SpreadMode.NONE
+    ) {
+      return null;
+    }
+    let widest = null;
+    for (const view of this._pages) {
+      if (!widest || view.width > widest.width) {
+        widest = view;
+      }
+    }
+    const pageWidth = widest?.div.offsetWidth;
+    return pageWidth > 0 ? { pageWidth, rtl: this._isContainerRtl } : null;
+  }
+
+  /**
+   * [minerva] Moves a preview (`tx`, `ty` at the scale factor `k`, see
+   * `previewScale()`) to where `commitScale()` can show it, given where the
+   * viewer is laid out (`viewer`, client coordinates): with the pages as wide
+   * as they're shown, centred if narrower than the container, else covering
+   * it (the scroll position can't go past either side), and the viewer's top
+   * no lower than with the container scrolled to the top, nor its bottom
+   * higher than the container's (unless all of it fits: then at the top).
+   * Without it, zooming out near either end of the document, or around an
+   * origin off the pages' centre, previewed the pages where the commit
+   * couldn't keep them (the scroll position is clamped, the pages are
+   * centred), and they jumped there as the gesture ended. It's approximate by
+   * as much as the page borders, the gaps between the pages and the viewer's
+   * padding, which a preview scales and a commit doesn't.
+   * @param {Object} preview
+   * @param {number} k
+   * @param {Object} viewer - `left`, `top`, `width`, `height`.
+   */
+  #limitZoomPreview(preview, k, viewer) {
+    const { limits } = preview;
+    if (!limits) {
+      return;
+    }
+    const { container } = this;
+    const rect = container.getBoundingClientRect();
+    const left = rect.left + container.clientLeft,
+      top = rect.top + container.clientTop;
+    const { clientWidth: width, clientHeight: height } = container;
+
+    const shownTop = viewer.top + preview.ty;
+    const maxTop = viewer.top + container.scrollTop;
+    const minTop = Math.min(maxTop, top + height - viewer.height * k);
+    preview.ty += MathClamp(shownTop, minTop, maxTop) - shownTop;
+
+    // Where the widest page is laid out in the viewer: centred, or else
+    // overflowing it on the end side.
+    const { pageWidth, rtl } = limits;
+    let pageLeft = (viewer.width - pageWidth) / 2;
+    if (pageLeft < 0) {
+      pageLeft = rtl ? viewer.width - pageWidth : 0;
+    }
+    const shownLeft = viewer.left + preview.tx + pageLeft * k,
+      shownWidth = pageWidth * k;
+    const limitedLeft =
+      shownWidth <= width
+        ? left + (width - shownWidth) / 2
+        : MathClamp(shownLeft, left + width - shownWidth, left);
+    preview.tx += limitedLeft - shownLeft;
   }
 
   /**
