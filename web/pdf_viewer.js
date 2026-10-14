@@ -3240,6 +3240,50 @@ class PDFViewer {
   }
 
   /**
+   * [minerva] Renders the visible pages that have finished rendering again,
+   * in place, at their current scale and rotation, as a zoom does: each keeps
+   * showing its canvas until the new one has been drawn, and keeps its layers
+   * as they are (their detail views render again too). For when the pixels of
+   * a finished page may be gone, which pdf.js can't tell: GPU-backed canvases
+   * (see `enableHWA`) can come back blank after the window was hidden, once
+   * WebKit has let the system purge their backing stores, and nothing else
+   * would ever render those pages again while they stay in the page cache.
+   *
+   * It ends with an `update()`, which renders them and anything else that is
+   * still to render (lifting `releaseRenderingResources()`). During a scale
+   * preview nothing is reset, as its commit renders the pages again anyway.
+   *
+   * @returns {number} The number of pages to be rendered again.
+   */
+  redrawVisiblePages() {
+    if (this.#destroyed || !this.pdfDocument) {
+      return 0;
+    }
+    let count = 0;
+    if (!this.#zoomPreview) {
+      for (const { view } of this._getVisiblePages().views) {
+        if (view.renderingState !== RenderingStates.FINISHED || !view.canvas) {
+          continue;
+        }
+        // As `PDFPageView.update()` on a scale change, minus the hiding of
+        // the kept layers: at an unchanged scale they need no relayout.
+        view.reset({
+          keepAnnotationLayer: true,
+          keepAnnotationEditorLayer: true,
+          keepXfaLayer: true,
+          keepTextLayer: true,
+          keepCanvasWrapper: true,
+          keepAppLayer: true,
+          hideKeptLayers: false,
+        });
+        count++;
+      }
+    }
+    this.update();
+    return count;
+  }
+
+  /**
    * [minerva] Destroys the viewer. It closes the current document as
    * `setDocument(null)` does (releasing all its pages), removes the viewer's
    * own listeners (container scroll and resize, `eventBus`, `document`) and
