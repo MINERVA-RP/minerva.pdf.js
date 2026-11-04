@@ -468,6 +468,9 @@ class PDFViewer {
 
   #resizeTimeoutId = null;
 
+  // [minerva] See `liveRefit`.
+  #liveRefit = false;
+
   // [minerva] The container's `clientWidth` and `clientHeight` as of its last
   // resize, for `clampScale()`, which mustn't force a layout.
   #containerSize = null;
@@ -3673,6 +3676,24 @@ class PDFViewer {
   }
 
   /**
+   * [minerva] While true, a `refitOnResize` refit follows every resize of the
+   * container at once, in the resize observer's callback, instead of at most
+   * every `REFIT_ON_RESIZE_INTERVAL`. The host sets it for the length of an
+   * animated layout change (a docked panel gliding open beside the viewer),
+   * where the throttle that keeps a sash drag cheap would show as the page
+   * jumping in size a few times; the pages stay CSS-scaled until the resizing
+   * stops either way.
+   * @type {boolean}
+   */
+  get liveRefit() {
+    return this.#liveRefit;
+  }
+
+  set liveRefit(value) {
+    this.#liveRefit = !!value;
+  }
+
+  /**
    * [minerva] Called by the container's resize observer: records its size (see
    * `clampScale()`), then schedules applying a pending view (see
    * `#applyPendingView()`) or, with the `refitOnResize` option, fitting a named
@@ -3703,6 +3724,20 @@ class PDFViewer {
         (this.#refitOnResize === "both" &&
           previous?.clientHeight !== clientHeight))
     ) {
+      if (this.#liveRefit) {
+        // [minerva] See `liveRefit`: fit now, in step with the container, so
+        // the page never lags a frame behind it; drop any refit still queued.
+        if (this.#resizeRafId !== null) {
+          cancelAnimationFrame(this.#resizeRafId);
+          this.#resizeRafId = null;
+        }
+        if (this.#resizeTimeoutId !== null) {
+          clearTimeout(this.#resizeTimeoutId);
+          this.#resizeTimeoutId = null;
+        }
+        this.#onResizeFrame();
+        return;
+      }
       this.#scheduleResizeWork(/* throttle = */ true);
     }
   }
