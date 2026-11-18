@@ -76,7 +76,7 @@ import { removeNullCharacters } from "./ui_utils.js";
  * text without the worker extracting it a second time. Not called again when
  * the layer is only updated (zoom, rotation).
  * @callback TextContentHandler
- * @param {{items: Array<Object>, styles: Object}} textContent
+ * @param {{items: Array<Object>, styles: Object<string, Object>}} textContent
  * @param {PDFPageProxy} pdfPage
  */
 

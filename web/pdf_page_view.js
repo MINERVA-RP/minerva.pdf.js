@@ -579,14 +579,18 @@ class PDFPageView extends BasePDFPageView {
     try {
       await this.textLayer.render({
         viewport: this.viewport,
-        images: this.imageCoordinates
-          ? new TextLayerImages(
-              this.imagesRightClickMinSize,
-              this.imageCoordinates,
-              this.viewport,
-              () => this.canvas
-            )
-          : null,
+        // [minerva] Not for coordinates recorded for `recordImageCoordinates`
+        // alone: those are the embedder's, and the placeholders would cover
+        // the page's images with canvases in the text layer.
+        images:
+          this.imageCoordinates && this.imagesRightClickMinSize !== -1
+            ? new TextLayerImages(
+                this.imagesRightClickMinSize,
+                this.imageCoordinates,
+                this.viewport,
+                () => this.canvas
+              )
+            : null,
       });
     } catch (ex) {
       if (ex instanceof AbortException) {
