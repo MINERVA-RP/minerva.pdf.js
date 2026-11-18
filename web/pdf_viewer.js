@@ -33,6 +33,8 @@
 /** @typedef {import("./pdf_rendering_queue.js").PreRenderPages} PreRenderPages */
 // [minerva] See the `textLayerOptions` option.
 /** @typedef {import("./text_layer_builder.js").TextDecorator} TextDecorator */
+// eslint-disable-next-line max-len
+/** @typedef {import("./text_layer_builder.js").TextContentHandler} TextContentHandler */
 
 import {
   AnnotationEditorType,
@@ -214,6 +216,10 @@ function normalizeFitPadding(value) {
  *   its first page has rendered (which gives every page its real size, and is
  *   needed for printing), but only as they are rendered. The default value is
  *   `5000`.
+ * @property {boolean} [recordImageCoordinates] - ([minerva] local option.)
+ *   Record where each page's images are drawn as it is first rendered; see the
+ *   `recordImageCoordinates` option of `PDFPageView`. The default value is
+ *   `false`.
  * @property {boolean} [enableAppLayer] - ([minerva] local option.) Give each
  *   page an `appLayer` element for the embedder's own per-page content, kept
  *   when the pages are zoomed or rotated; see the `enableAppLayer` option of
@@ -273,6 +279,8 @@ function normalizeFitPadding(value) {
 /**
  * @typedef {Object} TextLayerOptions
  * @property {TextDecorator} [textDecorator] - See `TextLayerBuilder`.
+ * @property {TextContentHandler} [textContentHandler] - See
+ *   `TextLayerBuilder`.
  * @property {function(string): string} [copyTextTransform] - See
  *   `TextLayerBuilder`. Not used when the whole document is copied (select
  *   all).
@@ -449,6 +457,9 @@ class PDFViewer {
 
   #deferHiddenLayers = false; // [minerva] See the `deferHiddenLayers` option.
 
+  // [minerva] See the `recordImageCoordinates` option.
+  #recordImageCoordinates = false;
+
   #textLayerOptions = null; // [minerva] See the `textLayerOptions` option.
 
   // [minerva] The ids of the pages visible at the last `update()`; see
@@ -612,6 +623,8 @@ class PDFViewer {
       options.lazyPageInitThreshold ?? AppOptions.get("lazyPageInitThreshold");
     this.#enableAppLayer = options.enableAppLayer === true; // [minerva]
     this.#deferHiddenLayers = options.deferHiddenLayers === true; // [minerva]
+    // [minerva]
+    this.#recordImageCoordinates = options.recordImageCoordinates === true;
     this.#textLayerOptions = options.textLayerOptions || null; // [minerva]
     // [minerva] See the `fitPadding`, `refitOnResize`, `minScale` and
     // `maxScale` options.
@@ -1336,6 +1349,7 @@ class PDFViewer {
             enableOptimizedPartialRendering:
               this.enableOptimizedPartialRendering,
             imagesRightClickMinSize: this.imagesRightClickMinSize,
+            recordImageCoordinates: this.#recordImageCoordinates, // [minerva]
             pageColors,
             l10n: this.l10n,
             layerProperties: this._layerProperties,

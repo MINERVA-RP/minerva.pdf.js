@@ -114,6 +114,13 @@ import { XfaLayerBuilder } from "./xfa_layer_builder.js";
  *   the pixels of a 3x screen. It doesn't apply to the zoomed-in detail view
  *   (see `enableDetailCanvas`), which keeps the full device pixel ratio. Use
  *   `-1` for no limit. The default value is `-1`, except on phones (`2`).
+ * @property {boolean} [recordImageCoordinates] - ([minerva] local option.)
+ *   Record where the page's images are drawn (`imageCoordinates`, normalized
+ *   to the page) as the page is first rendered unrotated, like
+ *   `imagesRightClickMinSize` does, but without inserting anything into the
+ *   text layer. Only an unrotated render records, so that the coordinates are
+ *   in the frame of the unrotated page (the `appLayer`'s). The default value
+ *   is `false`.
  * @property {boolean} [enableAppLayer] - ([minerva] local option.) Give the
  *   page an empty `appLayer` element, above the other layers, for the embedder
  *   to fill with its own per-page content (e.g. highlights and notes). It is
@@ -339,6 +346,7 @@ class PDFPageView extends BasePDFPageView {
       enableAutoLinking: this.#enableAutoLinking,
       enableAppLayer: this.#enableAppLayer, // [minerva]
       deferHiddenLayers: this.#deferHiddenLayers, // [minerva]
+      recordImageCoordinates: this.recordImageCoordinates, // [minerva]
       commentManager: this.#commentManager,
       l10n: this.l10n,
     });
@@ -1157,6 +1165,7 @@ class PDFPageView extends BasePDFPageView {
         abortSignal: this.#abortSignal,
         textDecorator: textLayerOptions?.textDecorator, // [minerva]
         copyTextTransform: textLayerOptions?.copyTextTransform, // [minerva]
+        textContentHandler: textLayerOptions?.textContentHandler, // [minerva]
       });
     }
 
@@ -1243,7 +1252,10 @@ class PDFPageView extends BasePDFPageView {
       !this.recordedBBoxes;
 
     const recordImages =
-      this.imagesRightClickMinSize !== -1 && !this.imageCoordinates;
+      (this.imagesRightClickMinSize !== -1 ||
+        // [minerva] See the `recordImageCoordinates` option.
+        (this.recordImageCoordinates && this.rotation === 0)) &&
+      !this.imageCoordinates;
 
     // Rendering area
     const transform = outputScale.scaled

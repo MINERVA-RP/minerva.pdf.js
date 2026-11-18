@@ -53,6 +53,8 @@ import { removeNullCharacters } from "./ui_utils.js";
  *   option.) What is copied from the text layer, given the selected text
  *   (Unicode-normalized, as upstream copies it). Not used with
  *   `enablePermissions`.
+ * @property {TextContentHandler} [textContentHandler] - ([minerva] local
+ *   option.) See `TextContentHandler`.
  */
 
 /**
@@ -68,11 +70,54 @@ import { removeNullCharacters } from "./ui_utils.js";
  */
 
 /**
+ * ([minerva]) Receives the page's text content once the layer is first
+ * rendered: its text items (not the marked-content ones) and their styles, as
+ * the layer was built from them, so that an embedder can analyse the page's
+ * text without the worker extracting it a second time. Not called again when
+ * the layer is only updated (zoom, rotation).
+ * @callback TextContentHandler
+ * @param {{items: Array<Object>, styles: Object}} textContent
+ * @param {PDFPageProxy} pdfPage
+ */
+
+/**
  * @typedef {Object} TextLayerBuilderRenderOptions
  * @property {PageViewport} viewport
  * @property {TextLayerImages} images
  * @property {Object} [textContentParams]
  */
+
+/**
+ * [minerva] See the `textContentHandler` option: `source`, passed through
+ * unchanged, with its text items and styles collected into `textContent` as
+ * they're read. A plain pull source rather than `pipeThrough()`, which older
+ * WebKit builds lack.
+ * @param {ReadableStream} source
+ * @param {{items: Array<Object>, styles: Object}} textContent
+ * @returns {ReadableStream}
+ */
+function collectTextContent(source, textContent) {
+  const reader = source.getReader();
+  return new ReadableStream({
+    async pull(controller) {
+      const { value, done } = await reader.read();
+      if (done) {
+        controller.close();
+        return;
+      }
+      for (const item of value.items) {
+        if (item.str !== undefined) {
+          textContent.items.push(item);
+        }
+      }
+      Object.assign(textContent.styles, value.styles);
+      controller.enqueue(value);
+    },
+    cancel(reason) {
+      return reader.cancel(reason);
+    },
+  });
+}
 
 /**
  * The text layer builder provides text selection functionality for the PDF.
@@ -96,6 +141,8 @@ class TextLayerBuilder {
 
   #copyTextTransform = null; // [minerva] See the `copyTextTransform` option.
 
+  #textContentHandler = null; // [minerva] See the `textContentHandler` option.
+
   static #textLayers = new Map();
 
   // [minerva] The text layers that the (non-collapsed) selection intersects, as
@@ -116,6 +163,7 @@ class TextLayerBuilder {
     abortSignal = null,
     textDecorator = null,
     copyTextTransform = null,
+    textContentHandler = null,
   }) {
     this.pdfPage = pdfPage;
     this.highlighter = highlighter;
@@ -125,6 +173,7 @@ class TextLayerBuilder {
     this.#abortSignal = abortSignal;
     this.#textDecorator = textDecorator; // [minerva]
     this.#copyTextTransform = copyTextTransform; // [minerva]
+    this.#textContentHandler = textContentHandler; // [minerva]
 
     this.div = document.createElement("div");
     this.div.tabIndex = 0;
@@ -158,13 +207,21 @@ class TextLayerBuilder {
     }
 
     this.cancel();
+    let textContentSource = this.pdfPage.streamTextContent(
+      textContentParams || {
+        includeMarkedContent: true,
+        disableNormalization: true,
+      }
+    );
+    // [minerva] See the `textContentHandler` option.
+    const textContent = this.#textContentHandler
+      ? { items: [], styles: Object.create(null) }
+      : null;
+    if (textContent) {
+      textContentSource = collectTextContent(textContentSource, textContent);
+    }
     this.#textLayer = new TextLayer({
-      textContentSource: this.pdfPage.streamTextContent(
-        textContentParams || {
-          includeMarkedContent: true,
-          disableNormalization: true,
-        }
-      ),
+      textContentSource,
       images,
       container: this.div,
       viewport,
@@ -208,6 +265,16 @@ class TextLayerBuilder {
     this.#onAppend?.(this.div);
     this.highlighter?.enable();
     this.accessibilityManager?.enable();
+
+    if (textContent) {
+      // [minerva] See the `textContentHandler` option. The embedder's errors
+      // aren't the layer's.
+      try {
+        this.#textContentHandler(textContent, this.pdfPage);
+      } catch (ex) {
+        console.error("textContentHandler:", ex);
+      }
+    }
   }
 
   hide() {

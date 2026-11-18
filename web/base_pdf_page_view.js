@@ -38,6 +38,9 @@ class BasePDFPageView extends RenderableView {
 
   imagesRightClickMinSize = -1;
 
+  // [minerva] See the `recordImageCoordinates` option of `PDFPageView`.
+  recordImageCoordinates = false;
+
   eventBus = null;
 
   id = null;
@@ -59,6 +62,7 @@ class BasePDFPageView extends RenderableView {
     this.enableOptimizedPartialRendering =
       options.enableOptimizedPartialRendering ?? false;
     this.imagesRightClickMinSize = options.imagesRightClickMinSize ?? -1;
+    this.recordImageCoordinates = options.recordImageCoordinates === true; // [minerva]
     this.minDurationToUpdateCanvas = options.minDurationToUpdateCanvas ?? 500;
   }
 
@@ -237,7 +241,10 @@ class BasePDFPageView extends RenderableView {
         if (this.enableOptimizedPartialRendering) {
           this.recordedBBoxes ??= renderTask.recordedBBoxes;
         }
-        if (this.imagesRightClickMinSize !== -1) {
+        if (
+          this.imagesRightClickMinSize !== -1 ||
+          this.recordImageCoordinates // [minerva]
+        ) {
           this.imageCoordinates ??= this.pdfPage.imageCoordinates;
         }
       }
