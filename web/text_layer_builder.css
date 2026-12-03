@@ -161,6 +161,24 @@
     top: 0;
   }
 
+  /* [minerva] See `TextLayerBuilder.#showSelectionCatcher()`: the whole
+     window, in the top layer, but for a hole (clip-path) over the viewer's
+     scroll container. Undoes the popover defaults and the glyph rules above. */
+  .selectionCatcher {
+    position: fixed;
+    inset: 0;
+    width: auto;
+    height: auto;
+    margin: 0;
+    padding: 0;
+    border: 0;
+    background: transparent;
+    overflow: hidden;
+    transform: none;
+    cursor: text;
+    user-select: none;
+  }
+
   /* [minerva] Any span nested inside a text item with the `appended` class
      (find highlights, embedder decorations) stays in the text flow, as
      `.highlight.appended` above does; absolute positioning from

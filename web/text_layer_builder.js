@@ -55,6 +55,10 @@ import { removeNullCharacters } from "./ui_utils.js";
  *   `enablePermissions`.
  * @property {TextContentHandler} [textContentHandler] - ([minerva] local
  *   option.) See `TextContentHandler`.
+ * @property {function(Selection): (string|null)} [selectedText] - ([minerva]
+ *   local option.) The text to copy for the selection, or `null` to copy
+ *   `selection.toString()` (before `copyTextTransform`). The viewer fills in
+ *   the pages a selection spans that have no text layer in the DOM.
  */
 
 /**
@@ -141,6 +145,8 @@ class TextLayerBuilder {
 
   #copyTextTransform = null; // [minerva] See the `copyTextTransform` option.
 
+  #selectedText = null; // [minerva] See the `selectedText` option.
+
   #textContentHandler = null; // [minerva] See the `textContentHandler` option.
 
   static #textLayers = new Map();
@@ -150,6 +156,8 @@ class TextLayerBuilder {
   static #selectedTextLayers = null;
 
   static #selectionChangeAbortController = null;
+
+  static #selectionCatcher = null; // [minerva] See `#showSelectionCatcher()`.
 
   /**
    * @param {TextLayerBuilderOptions} options
@@ -164,6 +172,7 @@ class TextLayerBuilder {
     textDecorator = null,
     copyTextTransform = null,
     textContentHandler = null,
+    selectedText = null,
   }) {
     this.pdfPage = pdfPage;
     this.highlighter = highlighter;
@@ -174,9 +183,15 @@ class TextLayerBuilder {
     this.#textDecorator = textDecorator; // [minerva]
     this.#copyTextTransform = copyTextTransform; // [minerva]
     this.#textContentHandler = textContentHandler; // [minerva]
+    this.#selectedText = selectedText; // [minerva]
 
     this.div = document.createElement("div");
-    this.div.tabIndex = 0;
+    // [minerva] Not focusable (upstream sets `tabIndex = 0`). WebKit clears the
+    // text selection when a click moves focus to an element that doesn't hold
+    // the selection's start, so with one focusable layer per page, a
+    // Shift-click on another page dropped the selection instead of extending
+    // it. Nothing needs the focus: WebKit scrolls by keyboard from the clicked
+    // node, and the app routes its keys by the selection and the pointer.
     this.div.className = "textLayer";
   }
 
@@ -277,6 +292,14 @@ class TextLayerBuilder {
     }
   }
 
+  /**
+   * [minerva] Whether the layer's text is all in the DOM.
+   * @type {boolean}
+   */
+  get renderingDone() {
+    return this.#renderingDone;
+  }
+
   hide() {
     if (!this.div.hidden && this.#renderingDone) {
       // We turn off the highlighter in order to avoid to scroll into view an
@@ -354,13 +377,25 @@ class TextLayerBuilder {
       opts
     );
 
+    // [minerva] See `#showSelectionCatcher()`.
+    div.addEventListener(
+      "pointerdown",
+      event => {
+        TextLayerBuilder.#showSelectionCatcher(div, event);
+      },
+      opts
+    );
+
     div.addEventListener(
       "copy",
       event => {
         if (!this.#enablePermissions) {
           const selection = document.getSelection();
+          // [minerva] See the `selectedText` option.
           let text = removeNullCharacters(
-            normalizeUnicode(selection.toString())
+            normalizeUnicode(
+              this.#selectedText?.(selection) ?? selection.toString()
+            )
           );
           // [minerva] See the `copyTextTransform` option.
           if (this.#copyTextTransform) {
@@ -400,6 +435,58 @@ class TextLayerBuilder {
     }
   }
 
+  /**
+   * [minerva] Keeps a drag-select that begins in a text layer inside its
+   * viewer. Where the pointer travels outside the viewer's scroll container,
+   * the browser extended the selection through the DOM to whatever text lay
+   * there: a document's title above the viewer, an editor beside it. For the
+   * drag, a transparent element in the text layer covers the window but for
+   * the scroll container. It's shown in the top layer (a popover), so nothing
+   * paints over it however the page stacks its layers, and the browser leaves
+   * the selection where it was while the pointer is over it. Only for the
+   * mouse: touch selects with handles, and a tap's mouse events come after its
+   * pointerup.
+   * @param {HTMLDivElement} textLayerDiv
+   * @param {PointerEvent} event
+   */
+  static #showSelectionCatcher(textLayerDiv, event) {
+    let catcher = this.#selectionCatcher;
+    if (event.target === catcher) {
+      // Left showing by a press whose release never arrived.
+      this.#hideSelectionCatcher();
+      return;
+    }
+    if (event.pointerType !== "mouse" || event.button !== 0 || event.ctrlKey) {
+      return;
+    }
+    const scroller = textLayerDiv.closest(".pdfViewer")?.parentElement;
+    if (!scroller || typeof textLayerDiv.showPopover !== "function") {
+      return;
+    }
+    if (!catcher) {
+      catcher = this.#selectionCatcher = document.createElement("div");
+      catcher.className = "selectionCatcher";
+      catcher.popover = "manual";
+    }
+    const { left, top, right, bottom } = scroller.getBoundingClientRect();
+    catcher.style.clipPath =
+      "polygon(evenodd, 0 0, 100% 0, 100% 100%, 0 100%, 0 0, " +
+      `${left}px ${top}px, ${left}px ${bottom}px, ${right}px ${bottom}px, ` +
+      `${right}px ${top}px, ${left}px ${top}px)`;
+    textLayerDiv.append(catcher); // Moving a popover hides it.
+    try {
+      catcher.showPopover();
+    } catch {
+      catcher.remove();
+    }
+  }
+
+  // [minerva] See `#showSelectionCatcher()`.
+  static #hideSelectionCatcher() {
+    // Removing a popover from the document hides it.
+    this.#selectionCatcher?.remove();
+  }
+
   static #removeGlobalSelectionListener(textLayerDiv) {
     this.#textLayers.delete(textLayerDiv);
     this.#selectedTextLayers?.delete(textLayerDiv); // [minerva]
@@ -407,6 +494,7 @@ class TextLayerBuilder {
     if (this.#textLayers.size === 0) {
       this.#selectionChangeAbortController?.abort();
       this.#selectionChangeAbortController = null;
+      this.#hideSelectionCatcher(); // [minerva]
     }
   }
 
@@ -445,6 +533,16 @@ class TextLayerBuilder {
       }
     };
 
+    // [minerva] See `#showSelectionCatcher()`. In the capture phase, so that no
+    // handler stopping the event can leave it covering the window; the event's
+    // target and the browser's handling of it are settled before dispatch.
+    for (const type of ["mouseup", "pointercancel", "dragstart"]) {
+      document.addEventListener(type, () => this.#hideSelectionCatcher(), {
+        capture: true,
+        signal,
+      });
+    }
+
     let isPointerDown = false;
     document.addEventListener(
       "pointerdown",
@@ -465,6 +563,7 @@ class TextLayerBuilder {
       "blur",
       () => {
         isPointerDown = false;
+        this.#hideSelectionCatcher(); // [minerva]
         this.#textLayers.forEach(reset);
       },
       { signal }

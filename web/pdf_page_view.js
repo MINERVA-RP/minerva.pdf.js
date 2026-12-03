@@ -1170,6 +1170,7 @@ class PDFPageView extends BasePDFPageView {
         textDecorator: textLayerOptions?.textDecorator, // [minerva]
         copyTextTransform: textLayerOptions?.copyTextTransform, // [minerva]
         textContentHandler: textLayerOptions?.textContentHandler, // [minerva]
+        selectedText: this.#layerProperties.selectedText, // [minerva]
       });
     }
 

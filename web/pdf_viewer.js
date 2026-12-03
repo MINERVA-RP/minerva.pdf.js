@@ -296,6 +296,50 @@ function normalizeFitPadding(value) {
  *   The default value is `null`, i.e. instant.
  */
 
+/**
+ * [minerva] The nodes the document's text selection starts and ends in, or
+ * `null` without a non-collapsed selection. Reads no layout.
+ * @returns {Array<Node>|null}
+ */
+function selectionEndNodes() {
+  const selection = globalThis.document?.getSelection();
+  if (!selection || selection.isCollapsed || selection.rangeCount === 0) {
+    return null;
+  }
+  const first = selection.getRangeAt(0);
+  const last = selection.getRangeAt(selection.rangeCount - 1);
+  return [first.startContainer, last.endContainer];
+}
+
+/**
+ * [minerva] The text of `range` within `textLayer`: the characters of its text
+ * nodes, and a line break for each `<br>` (which ends a line in a text layer),
+ * as the selection's own text has them.
+ * @param {Range} range
+ * @param {HTMLElement} textLayer
+ * @returns {string}
+ */
+function rangeTextIn(range, textLayer) {
+  const walker = document.createTreeWalker(
+    textLayer,
+    NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT
+  );
+  let text = "";
+  for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+    if (!range.intersectsNode(node)) {
+      continue;
+    }
+    if (node.nodeType === Node.TEXT_NODE) {
+      const start = node === range.startContainer ? range.startOffset : 0;
+      const end = node === range.endContainer ? range.endOffset : node.length;
+      text += node.data.slice(start, end);
+    } else if (node.nodeName === "BR") {
+      text += "\n";
+    }
+  }
+  return text;
+}
+
 class PDFPageViewBuffer {
   // Here we rely on the fact that `Set`s preserve the insertion order.
   #buf = new Set();
@@ -313,9 +357,7 @@ class PDFPageViewBuffer {
     }
     buf.add(view);
 
-    if (buf.size > this.#size) {
-      this.#destroyFirstView();
-    }
+    this.#evict(); // [minerva]
   }
 
   /**
@@ -343,9 +385,7 @@ class PDFPageViewBuffer {
       }
     }
 
-    while (buf.size > this.#size) {
-      this.#destroyFirstView();
-    }
+    this.#evict(); // [minerva]
   }
 
   has(view) {
@@ -356,11 +396,39 @@ class PDFPageViewBuffer {
     return this.#buf.keys();
   }
 
-  #destroyFirstView() {
-    const firstView = this.#buf.keys().next().value;
-
-    firstView?.destroy();
-    this.#buf.delete(firstView);
+  /**
+   * [minerva] Destroys the least recently pushed views until the buffer holds
+   * `#size` of them, not counting (and never destroying) a page that holds
+   * either end of the user's text selection. Destroying that page removes the
+   * text node the selection starts or ends in, so the selection collapsed as
+   * soon as a long scroll had gone a page-cache's worth of pages from where it
+   * began, and a Shift-click there could no longer extend it. Those (at most
+   * two) pages are kept on top of the size, so the window of pages the cache
+   * keeps for rendering doesn't shrink.
+   */
+  #evict() {
+    const buf = this.#buf;
+    if (buf.size <= this.#size) {
+      return;
+    }
+    const ends = selectionEndNodes();
+    const kept = new Set();
+    if (ends) {
+      for (const view of buf) {
+        if (ends.some(node => view.div.contains(node))) {
+          kept.add(view);
+        }
+      }
+    }
+    while (buf.size > this.#size + kept.size) {
+      for (const view of buf) {
+        if (!kept.has(view)) {
+          view.destroy();
+          buf.delete(view);
+          break;
+        }
+      }
+    }
   }
 
   /**
@@ -461,6 +529,10 @@ class PDFViewer {
   #recordImageCoordinates = false;
 
   #textLayerOptions = null; // [minerva] See the `textLayerOptions` option.
+
+  // [minerva] The text of the pages a selection spans, by page number (`null`
+  // while it's being fetched). See `#selectedText()`.
+  #pageTexts = new Map();
 
   // [minerva] The ids of the pages visible at the last `update()`; see
   // `deferHiddenLayers`.
@@ -963,6 +1035,10 @@ class PDFViewer {
       get textLayerOptions() {
         return self.#textLayerOptions;
       },
+      // [minerva] See `TextLayerBuilder`'s `selectedText` option.
+      selectedText(selection) {
+        return self.#selectedText(selection);
+      },
     });
   }
 
@@ -1086,13 +1162,128 @@ class PDFViewer {
     return texts.join("\n");
   }
 
+  /**
+   * [minerva] The page number of the page that `node` is in, if it's one of
+   * this viewer's, else 0.
+   * @param {Node} node
+   * @returns {number}
+   */
+  #pageNumberOf(node) {
+    const element =
+      node.nodeType === Node.ELEMENT_NODE ? node : node.parentElement;
+    const page = element?.closest(".page");
+    return page && this.viewer.contains(page)
+      ? Number(page.getAttribute("data-page-number")) || 0
+      : 0;
+  }
+
+  /**
+   * [minerva] The first and last page of a selection (of one range) in this
+   * viewer that has pages between them, else `null`.
+   * @param {Selection} selection
+   * @returns {{first: number, last: number}|null}
+   */
+  #selectedPages(selection) {
+    if (selection?.rangeCount !== 1 || selection.isCollapsed) {
+      return null;
+    }
+    const range = selection.getRangeAt(0);
+    const first = this.#pageNumberOf(range.startContainer);
+    const last = this.#pageNumberOf(range.endContainer);
+    return first > 0 && last - first >= 2 ? { first, last } : null;
+  }
+
+  /**
+   * [minerva] Fetches the text of the pages between the first and the last page
+   * of the selection, for `#selectedText()`, which needs it at once when the
+   * user copies. Runs on "selectionchange".
+   */
+  #fetchSelectedPageTexts() {
+    const pages = this.#selectedPages(document.getSelection());
+    const { pdfDocument } = this;
+    if (!pages || !pdfDocument) {
+      return;
+    }
+    const pageTexts = this.#pageTexts;
+    for (
+      let pageNumber = pages.first + 1;
+      pageNumber < pages.last;
+      pageNumber++
+    ) {
+      if (pageTexts.has(pageNumber)) {
+        continue;
+      }
+      pageTexts.set(pageNumber, null);
+      pdfDocument
+        .getPage(pageNumber)
+        .then(page => page.getTextContent())
+        .then(
+          ({ items }) => {
+            // As `getAllText()` puts it together.
+            const buffer = [];
+            for (const item of items) {
+              if (item.str) {
+                buffer.push(item.str);
+              }
+              if (item.hasEOL) {
+                buffer.push("\n");
+              }
+            }
+            pageTexts.set(pageNumber, removeNullCharacters(buffer.join("")));
+          },
+          () => {
+            pageTexts.delete(pageNumber);
+          }
+        );
+    }
+  }
+
+  /**
+   * [minerva] The text to copy for a selection that spans pages with no text
+   * layer in the DOM (not rendered yet, or destroyed by the page cache), which
+   * the selection's own text leaves out: those pages' text from the document,
+   * between the selected text of the pages that are shown. `null` when every
+   * page is shown (copy the selection's text), or when the text of one isn't
+   * fetched yet.
+   * @param {Selection} selection
+   * @returns {string|null}
+   */
+  #selectedText(selection) {
+    const pages = this.#selectedPages(selection);
+    if (!pages) {
+      return null;
+    }
+    const range = selection.getRangeAt(0);
+    const texts = [];
+    let filled = false;
+    for (let pageNumber = pages.first; pageNumber <= pages.last; pageNumber++) {
+      const textLayer = this._pages[pageNumber - 1]?.textLayer;
+      let text;
+      if (textLayer?.renderingDone && textLayer.div.isConnected) {
+        text = rangeTextIn(range, textLayer.div);
+      } else {
+        text = this.#pageTexts.get(pageNumber);
+        if (typeof text !== "string") {
+          return null;
+        }
+        filled = true;
+      }
+      if (pageNumber < pages.last && text && !text.endsWith("\n")) {
+        text += "\n";
+      }
+      texts.push(text);
+    }
+    return filled ? texts.join("") : null;
+  }
+
   #copyCallback(textLayerMode, event) {
     const selection = document.getSelection();
     const { focusNode, anchorNode } = selection;
     if (
       anchorNode &&
       focusNode &&
-      selection.containsNode(this.#hiddenCopyElement)
+      selection.containsNode(this.#hiddenCopyElement) &&
+      selection.containsNode(this.viewer) // [minerva]
     ) {
       // About the condition above:
       //  - having non-null anchorNode and focusNode are here to guaranty that
@@ -1101,6 +1292,11 @@ class PDFViewer {
       //    to select manually (its display is none) but ctrl+A will select all
       //    including this element so having it in the selection means that all
       //    has been selected.
+      //  - [minerva] and so does the whole viewer: the element sits just before
+      //    it, and in the app other content comes before that (a document's
+      //    title), so a selection that runs from there into the first page
+      //    holds the element too, and the whole document was copied in place
+      //    of the text selected.
 
       if (
         this.#copyAllInProgress ||
@@ -1192,6 +1388,13 @@ class PDFViewer {
 
     this.#eventAbortController = new AbortController();
     const { signal } = this.#eventAbortController;
+
+    // [minerva] See `#selectedText()`.
+    document.addEventListener(
+      "selectionchange",
+      () => this.#fetchSelectedPageTexts(),
+      { signal }
+    );
 
     // Given that browsers don't handle huge amounts of DOM-elements very well,
     // enforce usage of PAGE-scrolling when loading *very* long/large documents.
@@ -1624,6 +1827,7 @@ class PDFViewer {
 
   _resetView() {
     this.#visibleIds = null; // [minerva] See `deferHiddenLayers`.
+    this.#pageTexts = new Map(); // [minerva] See `#selectedText()`.
     this._pages = [];
     this._currentPageNumber = 1;
     this._currentScale = UNKNOWN_SCALE;
