@@ -98,6 +98,7 @@ const EXPORT_DATA_PROPERTIES = [
   "italic",
   "loadedName",
   "missingFile",
+  "name", // [minerva] Exported by default, see `FontInfo.name`.
   "remeasure",
   "systemFontInfo",
   "vertical",
@@ -114,7 +115,6 @@ const EXPORT_DATA_EXTRA_PROPERTIES = [
   "isMonospace",
   "isSerifFont",
   "isSymbolicFont",
-  "name",
   "seacMap",
   "subtype",
   "toFontChar",

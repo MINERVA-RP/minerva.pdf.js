@@ -37,7 +37,8 @@ class FONT_INFO {
     "vertical",
   ];
 
-  static strings = ["fallbackName", "loadedName"];
+  // [minerva] "name" stays: embedders read it (e.g. italic/bold heuristics).
+  static strings = ["fallbackName", "loadedName", "name"];
 
   static OFFSET_BBOX = Math.ceil((this.bools.length * 2) / 8);
 

@@ -564,6 +564,12 @@ class FontFaceObject {
     return this.missingFile ? null : "font/opentype";
   }
 
+  // [minerva] Upstream only exports it with `fontExtraProperties` (for its
+  // debuggers); embedders read it, e.g. for italic/bold heuristics.
+  get name() {
+    return this.#fontData.name;
+  }
+
   get data() {
     return this.#fontData.data;
   }
