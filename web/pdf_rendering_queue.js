@@ -21,7 +21,7 @@
 /**
  * [minerva] How many views `PDFRenderingQueue.getHighestPriority` renders
  * around the visible ones, see its `preRender` parameter.
- * @typedef {Object} PreRenderPages
+ * @typedef {object} PreRenderPages
  * @property {number} lead - The number of views after the visible ones, in the
  *   scroll direction.
  * @property {number} trail - The number of views before the visible ones.
@@ -97,7 +97,7 @@ class PDFRenderingQueue {
   }
 
   /**
-   * @param {Object} currentlyVisiblePages
+   * @param {object} currentlyVisiblePages
    */
   renderHighestPriority(currentlyVisiblePages) {
     if (this.#idleTimeout) {
@@ -135,7 +135,7 @@ class PDFRenderingQueue {
   }
 
   /**
-   * @param {Object} visible
+   * @param {object} visible
    * @param {Array} views
    * @param {boolean} scrolledDown
    * @param {boolean} [preRenderExtra]
@@ -254,7 +254,6 @@ class PDFRenderingQueue {
    * Render a page or thumbnail view. This calls the appropriate function
    * based on the views state. If the view is already rendered it will return
    * `false`.
-   *
    * @param {RenderableView} view
    */
   renderView(view) {

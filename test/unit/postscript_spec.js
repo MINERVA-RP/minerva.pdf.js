@@ -36,6 +36,7 @@ import {
   PsUnaryNode,
 } from "../../src/core/postscript/ast.js";
 import { buildPostScriptJsFunction } from "../../src/core/postscript/js_evaluator.js";
+import { FormatError } from "../../src/shared/util.js";
 
 // Precision argument for toBeCloseTo() in trigonometric tests.
 const TRIGONOMETRY_EPS = 1e-10;
@@ -124,6 +125,20 @@ describe("PostScript Type 4 lexer, parser, and Wasm compiler", function () {
       expect(tok.id).toBe(TOKEN.number);
       expect(tok.value).toBe(0);
     });
+
+    it("returns number(0) for invalid operators/numbers, and correctly advances the position (bug 2086012)", function () {
+      const data = ["+", "foo", "-", "bar", "1e999", "baz"];
+      const lexer = new Lexer(data.join(" "));
+
+      for (let i = 0, ii = data.length; i < ii; i++) {
+        const tok = lexer.next();
+        expect(tok.id).toBe(TOKEN.number);
+        expect(tok.value).toBe(0);
+      }
+      const tok = lexer.next();
+      expect(tok.id).toBe(TOKEN.eof);
+      expect(tok.value).toBeNull();
+    });
   });
 
   // Parser
@@ -171,7 +186,10 @@ describe("PostScript Type 4 lexer, parser, and Wasm compiler", function () {
 
     it("throws on standalone if without preceding block", function () {
       const parser = new Parser(new Lexer("{ 1 if }"));
-      expect(() => parser.parse()).toThrow();
+      expect(() => parser.parse()).toThrowError(
+        FormatError,
+        "PostScript function: unexpected 'if' operator."
+      );
     });
 
     it("ignores content after closing brace (warns, does not throw)", function () {
@@ -180,11 +198,26 @@ describe("PostScript Type 4 lexer, parser, and Wasm compiler", function () {
     });
 
     it("throws when first token is not a left brace", function () {
-      expect(() => parsePostScriptFunction("add }")).toThrow();
+      expect(() => parsePostScriptFunction("add }")).toThrowError(
+        FormatError,
+        "PostScript function: expected token id 1, got 5."
+      );
     });
 
     it("throws when a procedure block is not followed by if or ifelse", function () {
-      expect(() => parsePostScriptFunction("{ { 1 } add }")).toThrow();
+      expect(() => parsePostScriptFunction("{ { 1 } add }")).toThrowError(
+        FormatError,
+        "PostScript function: a procedure block must be followed by 'if' or '{…} ifelse'."
+      );
+    });
+
+    it("throws when procedures are nested too deeply", function () {
+      const nested = n => `{ ${"true { ".repeat(n)}${"} if ".repeat(n)}}`;
+      expect(() => parsePostScriptFunction(nested(1000))).not.toThrow();
+      expect(() => parsePostScriptFunction(nested(1001))).toThrowError(
+        FormatError,
+        "PostScript function: procedures are nested too deeply."
+      );
     });
   });
 
@@ -334,6 +367,11 @@ describe("PostScript Type 4 lexer, parser, and Wasm compiler", function () {
       expect(r).toBeCloseTo(1, 9); // 7 mod 3 = 1
     });
 
+    it("mod by constant zero returns 0", async function () {
+      const r = compileAndRun("{ 0 mod }", [0, 10], [0, 10], [7]);
+      expect(r).toBe(0);
+    });
+
     it("compiles integer xor (bitwise)", async function () {
       // { 5 xor } with an integer-typed arg — exercises the non-boolean path in
       // _compileBitwiseOperandI32 and the xor case in _compileBitwiseNode.
@@ -356,6 +394,28 @@ describe("PostScript Type 4 lexer, parser, and Wasm compiler", function () {
     it("compiles cvi (truncate to integer)", async function () {
       const r = compileAndRun("{ 1.7 add cvi }", [0, 2], [0, 4], [0.5]);
       expect(r).toBeCloseTo(2, 9); // trunc(0.5 + 1.7) = trunc(2.2) = 2
+    });
+
+    it("converts NaN and out-of-range values to integers without trapping", function () {
+      expect(compileAndRun("{ sqrt cvi }", [-4, 4], [-10, 10], [-4])).toBe(0);
+      const range = [-1e12, 1e12];
+      expect(compileAndRun("{ 1e10 mul cvi }", [-4, 4], range, [1])).toBe(
+        1410065408
+      );
+      expect(compileAndRun("{ 1e10 mul cvi }", [-4, 4], range, [-1])).toBe(
+        -1410065408
+      );
+      expect(
+        compileAndRun("{ 1e300 mul 1e300 mul cvi }", [-4, 4], range, [1])
+      ).toBe(0);
+      expect(compileAndRun("{ pop 1e10 cvi }", [-4, 4], range, [1])).toBe(
+        1410065408
+      );
+      for (const op of ["1 bitshift", "not", "3 and", "0 xor"]) {
+        expect(
+          compileAndRun(`{ 1e10 mul ${op} }`, [-4, 4], range, [-1])
+        ).not.toBeNull();
+      }
     });
 
     it("compiles cvr (identity on reals)", async function () {
@@ -723,6 +783,12 @@ describe("PostScript Type 4 lexer, parser, and Wasm compiler", function () {
       expect(r).toBeCloseTo(0.5, 9);
     });
 
+    it("clamps output to the bottom of the declared range", async function () {
+      // sub falls below range [0, 1] → result clamped
+      const r = compileAndRun("{ sub }", [0, 1, 0, 1], [0, 1], [0.25, 0.75]);
+      expect(r).toBeCloseTo(0, 9);
+    });
+
     // Bitwise.
 
     it("compiles bitshift left (literal shift)", async function () {
@@ -791,6 +857,69 @@ describe("PostScript Type 4 lexer, parser, and Wasm compiler", function () {
       // ~5 = -6
       const r = compileAndRun("{ not }", [-256, 256], [-256, 256], [5]);
       expect(r).toBeCloseTo(-6, 9);
+    });
+
+    it("interprets boolean and integer not", function () {
+      const fn = src => {
+        const interpFn = buildPostScriptJsFunction(
+          src,
+          [-8, 8],
+          [-8, 8],
+          /* forceInterpreter = */ true
+        );
+        const dest = new Float64Array(1);
+        interpFn(new Float64Array([0]), 0, dest, 0);
+        return dest[0];
+      };
+      expect(fn("{ pop 0 not }")).toEqual(-1);
+      expect(fn("{ pop 1 not }")).toEqual(-2);
+      expect(fn("{ pop false not }")).toEqual(1);
+      expect(fn("{ 0.5 lt not }")).toEqual(0);
+      expect(fn("{ pop 1 2 or not }")).toEqual(-4);
+      expect(fn("{ pop true false or not }")).toEqual(0);
+      // Stack operations preserve types.
+      expect(fn("{ pop 0 false exch not exch pop }")).toEqual(-1);
+      expect(fn("{ pop false 0 exch not exch pop }")).toEqual(1);
+      expect(fn("{ pop false 0 index not exch pop }")).toEqual(1);
+      expect(fn("{ pop false 0 0 3 2 roll not 3 1 roll pop pop }")).toEqual(1);
+    });
+
+    it("interprets not when its operand type is unknown at compile time", function () {
+      const src = "{ dup 0.6 gt { true } { 0 } ifelse not exch pop }";
+      expect(buildPostScriptWasmFunction(src, [0, 1], [-1, 1])).toBeNull();
+      const jsFn = buildPostScriptJsFunction(src, [0, 1], [-1, 1]);
+      const dest = new Float64Array(1);
+      jsFn(new Float64Array([0.5]), 0, dest, 0);
+      expect(dest[0]).toEqual(-1);
+      jsFn(new Float64Array([0.7]), 0, dest, 0);
+      expect(dest[0]).toEqual(0);
+    });
+
+    it("compares booleans and numbers with eq and ne", function () {
+      expect(compileAndRun("{ pop 0 false eq }", [0, 1], [0, 1], [0.5])).toBe(
+        0
+      );
+      expect(compileAndRun("{ pop 1 true ne }", [0, 1], [0, 1], [0.5])).toBe(1);
+      expect(
+        compileAndRun("{ dup 0.5 gt 0 eq exch pop }", [0, 1], [0, 1], [0.3])
+      ).toBe(0);
+      expect(
+        compileAndRun("{ dup 0.5 gt 1 ne exch pop }", [0, 1], [0, 1], [0.7])
+      ).toBe(1);
+      expect(
+        compileAndRun("{ dup 0.5 gt true eq exch pop }", [0, 1], [0, 1], [0.7])
+      ).toBe(1);
+    });
+
+    it("interprets eq when an operand type is unknown at compile time", function () {
+      const src = "{ dup 0.6 gt { true } { 1 } ifelse 1 eq exch pop }";
+      expect(buildPostScriptWasmFunction(src, [0, 1], [0, 1])).toBeNull();
+      const jsFn = buildPostScriptJsFunction(src, [0, 1], [0, 1]);
+      const dest = new Float64Array(1);
+      jsFn(new Float64Array([0.5]), 0, dest, 0);
+      expect(dest[0]).toEqual(1);
+      jsFn(new Float64Array([0.7]), 0, dest, 0);
+      expect(dest[0]).toEqual(0);
     });
 
     // _compileNodeAsBoolI32 — ternary condition optimizations.
@@ -1049,6 +1178,26 @@ describe("PostScript Type 4 lexer, parser, and Wasm compiler", function () {
       );
       expect(r2).toBeCloseTo(0.5, 9);
     });
+
+    it("compiles functions with 9+ outputs (signed i32.const store offset)", async function () {
+      // Regression: each output's f64.store address is emitted as
+      // `i32.const (i * 8)`. i32.const immediates are *signed* LEB128, so the
+      // 9th output offset (64) must not be written with the unsigned encoder,
+      // which yields the byte 0x40 that Wasm decodes as -64 → out-of-bounds
+      // store → runtime trap. compileAndRun throws if the Wasm function traps.
+      for (const nOut of [9, 10, 16, 20]) {
+        const range = [];
+        for (let i = 0; i < nOut; i++) {
+          range.push(0, 1000);
+        }
+        const src = "{" + " dup".repeat(nOut - 1) + " }";
+        const out = compileAndRun(src, [0, 1], range, [0.5]);
+        expect(out.length).toBe(nOut);
+        for (const value of out) {
+          expect(value).toBeCloseTo(0.5, 10);
+        }
+      }
+    });
   });
 
   // PSStackToTree
@@ -1159,9 +1308,9 @@ describe("PostScript Type 4 lexer, parser, and Wasm compiler", function () {
     it("true and false become PsConstNode", function () {
       const out = toTree("{ true false }", 0);
       expect(out[0]).toBeInstanceOf(PsConstNode);
-      expect(out[0].value).toBe(true);
+      expect(out[0].value).toBeTrue();
       expect(out[1]).toBeInstanceOf(PsConstNode);
-      expect(out[1].value).toBe(false);
+      expect(out[1].value).toBeFalse();
     });
 
     it("copy duplicates the top n nodes", function () {
@@ -1260,6 +1409,90 @@ describe("PostScript Type 4 lexer, parser, and Wasm compiler", function () {
     it("fails cleanly on ifelse without a condition value", function () {
       const out = toTree("{ { 1 } { 2 } ifelse }", 0);
       expect(out).toBeNull();
+    });
+
+    it("limits work from successive stack-growing ifs", function () {
+      // Each guard forks the remaining evaluation, doubling the paths.
+      const src = `{ ${"dup { dup } if ".repeat(40)}}`;
+      expect(toTree(src, 1)).toBeNull();
+      expect(buildPostScriptWasmFunction(src, [0, 1], [0, 1])).toBeNull();
+
+      const fn = buildPostScriptJsFunction(src, [0, 1], [0, 1]);
+      const dest = new Float64Array(1);
+      fn(new Float64Array([0.5]), 0, dest, 0);
+      expect(dest[0]).toEqual(0.5);
+    });
+
+    it("gives up on deeply nested stack-growing ifs", function () {
+      // `pop` restores the stack depth on the true path, allowing deep forks
+      // without exceeding the stack size limit.
+      const src = `{ ${"dup { dup } if pop ".repeat(50000)}}`;
+      expect(toTree(src, 1)).toBeNull();
+    });
+
+    it("gives up comparing large structurally equal expressions", function () {
+      // Each chain shares its operands; comparing the two distinct DAGs
+      // would take exponential work without a limit.
+      const square = "dup mul ".repeat(40);
+      expect(toTree(`{ dup ${square} exch ${square} sub }`, 1)).toBeNull();
+    });
+
+    it("gives up on too deep expressions", function () {
+      // Reject deep outputs and operands before recursive tree traversal.
+      const chain = "sin ".repeat(12000);
+      const src = `{ ${chain} }`;
+      expect(toTree(src, 1)).toBeNull();
+      expect(buildPostScriptWasmFunction(src, [0, 1], [-1, 1])).toBeNull();
+
+      const cmpSrc = `{ dup ${chain} exch ${chain} sub }`;
+      expect(toTree(cmpSrc, 1)).toBeNull();
+      expect(buildPostScriptWasmFunction(cmpSrc, [0, 1], [-1, 1])).toBeNull();
+
+      const fn = buildPostScriptJsFunction(cmpSrc, [0, 1], [-1, 1]);
+      const dest = new Float64Array(1);
+      fn(new Float64Array([0.5]), 0, dest, 0);
+      expect(dest[0]).toEqual(0);
+    });
+
+    it("handles combined procedure, fork and expression depths", function () {
+      const dest = new Float64Array(1);
+
+      // Approach all three depth limits in the same evaluation.
+      const chain = "sin ".repeat(499);
+      const src =
+        `{ ${"true { ".repeat(999)}${"dup { dup } if pop ".repeat(999)}` +
+        `dup dup ${chain} exch ${chain} sub pop ${"} if ".repeat(999)}}`;
+      expect(toTree(src, 1)).toBeNull();
+      const fn = buildPostScriptJsFunction(src, [0, 1], [0, 1]);
+      fn(new Float64Array([0.5]), 0, dest, 0);
+      expect(dest[0]).toEqual(0.5);
+
+      // Nested `ifelse` blocks exceed the expression depth limit.
+      const ifElseSrc =
+        `{ ${"dup 0.5 lt { 1 } { ".repeat(1000)}0` +
+        `${" } ifelse".repeat(1000)} exch pop }`;
+      expect(toTree(ifElseSrc, 1)).toBeNull();
+      const ifElseFn = buildPostScriptJsFunction(ifElseSrc, [0, 1], [0, 1]);
+      ifElseFn(new Float64Array([0.3]), 0, dest, 0);
+      expect(dest[0]).toEqual(1);
+      ifElseFn(new Float64Array([0.7]), 0, dest, 0);
+      expect(dest[0]).toEqual(0);
+    });
+
+    it("keeps the results of not, eq and ne when exceeding the work limit", function () {
+      const square = "dup mul ".repeat(17);
+      const fn = tail => {
+        const src = `{ dup dup ${square} exch ${square} sub pop ${tail} }`;
+        expect(toTree(src, 1)).toBeNull();
+        const jsFn = buildPostScriptJsFunction(src, [0, 1], [-1, 1]);
+        const dest = new Float64Array(1);
+        jsFn(new Float64Array([0.5]), 0, dest, 0);
+        return dest[0];
+      };
+      expect(fn("pop 0 not")).toEqual(-1);
+      expect(fn("pop 0 false eq")).toEqual(0);
+      expect(fn("pop 0 false ne")).toEqual(1);
+      expect(fn("0.5 gt 0 eq")).toEqual(0);
     });
 
     // Optimisations
@@ -1386,7 +1619,7 @@ describe("PostScript Type 4 lexer, parser, and Wasm compiler", function () {
     it("x and false → false", function () {
       const out = toTree("{ false and }", 1);
       expect(out[0]).toBeInstanceOf(PsConstNode);
-      expect(out[0].value).toBe(false);
+      expect(out[0].value).toBeFalse();
     });
 
     it("x or false → x", function () {
@@ -1397,7 +1630,7 @@ describe("PostScript Type 4 lexer, parser, and Wasm compiler", function () {
     it("x or true → true", function () {
       const out = toTree("{ true or }", 1);
       expect(out[0]).toBeInstanceOf(PsConstNode);
-      expect(out[0].value).toBe(true);
+      expect(out[0].value).toBeTrue();
     });
 
     // not(comparison) → negated comparison
@@ -1478,7 +1711,7 @@ describe("PostScript Type 4 lexer, parser, and Wasm compiler", function () {
     it("x eq x → true (reflexive eq)", function () {
       const out = toTree("{ dup eq }", 1);
       expect(out[0]).toBeInstanceOf(PsConstNode);
-      expect(out[0].value).toBe(true);
+      expect(out[0].value).toBeTrue();
     });
 
     it("x and x → x (reflexive and)", function () {
@@ -1490,7 +1723,7 @@ describe("PostScript Type 4 lexer, parser, and Wasm compiler", function () {
     it("x ne x → false (reflexive ne)", function () {
       const out = toTree("{ dup ne }", 1);
       expect(out[0]).toBeInstanceOf(PsConstNode);
-      expect(out[0].value).toBe(false);
+      expect(out[0].value).toBeFalse();
     });
 
     it("_nodesEqual handles structurally-equal unary nodes", function () {
@@ -1585,7 +1818,7 @@ describe("PostScript Type 4 lexer, parser, and Wasm compiler", function () {
     it("false and x → false (second=false and)", function () {
       const out = toTree("{ false exch and }", 1);
       expect(out[0]).toBeInstanceOf(PsConstNode);
-      expect(out[0].value).toBe(false);
+      expect(out[0].value).toBeFalse();
     });
 
     it("false or x → x (second=false or)", function () {
@@ -1596,7 +1829,7 @@ describe("PostScript Type 4 lexer, parser, and Wasm compiler", function () {
     it("true or x → true (second=true or)", function () {
       const out = toTree("{ true exch or }", 1);
       expect(out[0]).toBeInstanceOf(PsConstNode);
-      expect(out[0].value).toBe(true);
+      expect(out[0].value).toBeTrue();
     });
 
     it("no simplification when second operand is a non-special constant", function () {
@@ -1782,18 +2015,18 @@ describe("PostScript Type 4 lexer, parser, and Wasm compiler", function () {
     });
 
     it("constant-folds comparison operators", function () {
-      expect(toTree("{ 1 1 eq }", 0)[0].value).toBe(true);
-      expect(toTree("{ 1 2 ne }", 0)[0].value).toBe(true);
-      expect(toTree("{ 2 1 gt }", 0)[0].value).toBe(true); // a=2 > b=1
-      expect(toTree("{ 1 1 ge }", 0)[0].value).toBe(true);
-      expect(toTree("{ 1 2 lt }", 0)[0].value).toBe(true); // a=1 < b=2
-      expect(toTree("{ 1 2 le }", 0)[0].value).toBe(true);
+      expect(toTree("{ 1 1 eq }", 0)[0].value).toBeTrue();
+      expect(toTree("{ 1 2 ne }", 0)[0].value).toBeTrue();
+      expect(toTree("{ 2 1 gt }", 0)[0].value).toBeTrue(); // a=2 > b=1
+      expect(toTree("{ 1 1 ge }", 0)[0].value).toBeTrue();
+      expect(toTree("{ 1 2 lt }", 0)[0].value).toBeTrue(); // a=1 < b=2
+      expect(toTree("{ 1 2 le }", 0)[0].value).toBeTrue();
     });
 
     it("constant-folds boolean and, or, xor and bitshift", function () {
-      expect(toTree("{ true false and }", 0)[0].value).toBe(false);
-      expect(toTree("{ false true or }", 0)[0].value).toBe(true);
-      expect(toTree("{ true false xor }", 0)[0].value).toBe(true);
+      expect(toTree("{ true false and }", 0)[0].value).toBeFalse();
+      expect(toTree("{ false true or }", 0)[0].value).toBeTrue();
+      expect(toTree("{ true false xor }", 0)[0].value).toBeTrue();
       expect(toTree("{ 4 2 bitshift }", 0)[0].value).toBe(16); // 4 << 2
     });
 

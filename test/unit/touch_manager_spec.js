@@ -13,214 +13,696 @@
  * limitations under the License.
  */
 
-// [minerva] Local spec: the `TouchManager` fixes (the pinch threshold, the
-// client-space origin, the optional `signal`, and a pinch whose `touchend` was
-// lost) and the `allowTwoFingerPan` option. The container is a plain
-// `EventTarget`, so this also runs in Node.js; the events are dispatched to it
-// directly, as if they had bubbled up.
-
 import { TouchManager } from "../../src/display/touch_manager.js";
 
 describe("TouchManager", function () {
-  class TestEvent extends Event {
-    preventDefaultCalls = 0;
+  // Offset screen coordinates so origin tests catch screen/client mix-ups.
+  const SCREEN_OFFSET = 1000;
 
-    constructor(type, { cancelable = true, ...props } = {}) {
-      super(type, { cancelable });
-      Object.assign(this, props);
-    }
-
-    preventDefault() {
-      this.preventDefaultCalls++;
-      super.preventDefault();
-    }
-  }
-
-  // The window is at (1000, 500) on the screen.
-  const SCREEN_OFFSET = [1000, 500];
-
-  function touch(identifier, clientX, clientY) {
+  function makeTouch(identifier, x, y = 0) {
     return {
       identifier,
-      clientX,
-      clientY,
-      screenX: clientX + SCREEN_OFFSET[0],
-      screenY: clientY + SCREEN_OFFSET[1],
+      screenX: x + SCREEN_OFFSET,
+      screenY: y + SCREEN_OFFSET,
+      clientX: x,
+      clientY: y,
     };
   }
 
-  function setUp(options = {}) {
-    const container = new EventTarget();
-    const calls = [];
-    const manager = new TouchManager({
-      container,
-      onPinchStart: () => calls.push(["start"]),
-      onPinching: (...args) => calls.push(["pinching", ...args]),
-      onPinchEnd: () => calls.push(["end"]),
-      ...options,
-    });
-    const dispatch = (type, props) => {
-      const evt = new TestEvent(type, props);
-      container.dispatchEvent(evt);
-      return evt;
-    };
-    // Two fingers down, `distance` apart horizontally, centred on (300, 200).
-    const pinchStart = distance => {
-      dispatch("pointerdown", { pointerType: "touch" });
-      dispatch("touchstart", { touches: [touch(0, 300 - distance / 2, 200)] });
-      dispatch("pointerdown", { pointerType: "touch" });
-      return dispatch("touchstart", {
-        touches: [
-          touch(0, 300 - distance / 2, 200),
-          touch(1, 300 + distance / 2, 200),
-        ],
-      });
-    };
-    const pinchMove = (distance, [x, y] = [300, 200], cancelable = true) =>
-      dispatch("touchmove", {
-        cancelable,
-        touches: [touch(0, x - distance / 2, y), touch(1, x + distance / 2, y)],
-      });
-    return { manager, calls, dispatch, pinchStart, pinchMove };
+  // A pair with the given span and midpoint.
+  function pair(span, center = 100, y = 0) {
+    return [
+      makeTouch(0, center - span / 2, y),
+      makeTouch(1, center + span / 2, y),
+    ];
   }
 
-  it("works without a signal, until destroyed", function () {
-    const { manager, calls, pinchStart } = setUp();
-    pinchStart(100);
-    expect(calls).toEqual([["start"]]);
+  class TouchManagerHelper {
+    #ac = new AbortController();
 
-    manager.destroy();
-    pinchStart(100);
-    expect(calls).toEqual([["start"]]);
+    constructor(options = {}) {
+      this.container = new EventTarget();
+      this.pannings = [];
+      this.pinchings = [];
+      this.pinchStarts = 0;
+      this.pinchEnds = 0;
+      this.defaultPrevented = [];
+
+      this.manager = new TouchManager({
+        container: this.container,
+        onPinchStart: () => {
+          this.pinchStarts += 1;
+        },
+        onPinching: (origin, prevDistance, distance, panX, panY) => {
+          this.pinchings.push({ origin, prevDistance, distance, panX, panY });
+        },
+        onPinchEnd: () => {
+          this.pinchEnds += 1;
+        },
+        onPanning: (dx, dy) => {
+          this.pannings.push([dx, dy]);
+        },
+        signal: this.#ac.signal,
+        ...options,
+      });
+    }
+
+    dispatch(type, touches, changedTouches, { cancelable = true } = {}) {
+      const event = Object.assign(new Event(type, { cancelable }), {
+        touches,
+        changedTouches,
+      });
+      this.container.dispatchEvent(event);
+      this.defaultPrevented.push(event.defaultPrevented);
+      return event;
+    }
+
+    destroy() {
+      this.manager.destroy();
+      this.#ac.abort();
+    }
+  }
+
+  it("tracks only touches whose starts reach the container", function () {
+    const helper = new TouchManagerHelper();
+    const own0 = makeTouch(0, 100);
+    const own1 = makeTouch(1, 300);
+    const foreign = makeTouch(2, 500);
+
+    helper.dispatch("touchstart", [own0], [own0]);
+    helper.dispatch("touchstart", [own0, own1, foreign], [own1]);
+    expect(helper.pinchStarts).toEqual(1);
+
+    helper.dispatch("touchend", [own1, foreign], [own0]);
+    expect(helper.pinchEnds).toEqual(1);
+
+    // The end of own1 is not delivered. The next start must remove its stale
+    // identifier before adding the newly changed touch.
+    const own3 = makeTouch(3, 100);
+    const own4 = makeTouch(4, 300);
+    helper.dispatch("touchstart", [foreign, own3], [own3]);
+    expect(helper.pinchStarts).toEqual(1);
+    helper.dispatch("touchstart", [foreign, own3, own4], [own4]);
+    expect(helper.pinchStarts).toEqual(2);
+
+    helper.destroy();
   });
 
-  it("is removed when its signal is aborted", function () {
-    const ac = new AbortController();
-    const { calls, pinchStart } = setUp({ signal: ac.signal });
-    ac.abort();
-    pinchStart(100);
-    expect(calls).toEqual([]);
-  });
+  it("re-baselines when exactly two tracked touches remain", function () {
+    const helper = new TouchManagerHelper();
+    const touch0 = makeTouch(0, 0);
+    const touch1 = makeTouch(1, 200);
+    const touch2 = makeTouch(2, 400);
 
-  it("doesn't pinch until the fingers' distance changed by more than the threshold", function () {
-    const { manager, calls, pinchStart, pinchMove } = setUp();
-    const threshold = manager.MIN_TOUCH_DISTANCE_TO_PINCH;
-    expect(threshold).toBeGreaterThan(0);
+    helper.dispatch("touchstart", [touch0], [touch0]);
+    helper.dispatch("touchstart", [touch0, touch1], [touch1]);
+    helper.dispatch("touchstart", [touch0, touch1, touch2], [touch2]);
+    helper.dispatch("touchend", [touch0, touch1], [touch2]);
 
-    pinchStart(100);
-    // Two fingers moving together, or nearly: a pan, not a pinch.
-    pinchMove(100 + threshold / 2, [320, 240]);
-    pinchMove(100 + threshold, [340, 260]);
-    pinchMove(100 - threshold, [360, 280]);
-    expect(calls).toEqual([["start"]]);
+    const moved0 = makeTouch(0, -50);
+    const moved1 = makeTouch(1, 250);
+    helper.dispatch("touchmove", [moved0, moved1], [moved0, moved1]);
+    expect(helper.pinchings).toEqual([]);
 
-    // Past the threshold, the pinch starts (the first move only sets it off)...
-    pinchMove(100 + threshold + 10);
-    expect(calls).toEqual([["start"]]);
-    // ... then every move zooms.
-    pinchMove(150 + threshold);
-    expect(calls.length).toEqual(2);
-    expect(calls[1][0]).toEqual("pinching");
-  });
-
-  it("reports the midpoint in client coordinates too", function () {
-    const { calls, pinchStart, pinchMove } = setUp();
-    pinchStart(100);
-    pinchMove(200);
-    pinchMove(300, [320, 180]);
-
-    expect(calls.at(-1)).toEqual([
-      "pinching",
-      [320 + SCREEN_OFFSET[0], 180 + SCREEN_OFFSET[1]], // Screen coordinates.
-      200,
-      300,
-      [320, 180],
+    const movedAgain0 = makeTouch(0, -100);
+    const movedAgain1 = makeTouch(1, 300);
+    helper.dispatch(
+      "touchmove",
+      [movedAgain0, movedAgain1],
+      [movedAgain0, movedAgain1]
+    );
+    expect(helper.pinchings).toEqual([
+      {
+        origin: [100, 0],
+        prevDistance: 300,
+        distance: 400,
+        panX: 0,
+        panY: 0,
+      },
     ]);
+
+    helper.destroy();
   });
 
-  it("ends a pinch once, when fewer than two fingers are left", function () {
-    const { calls, dispatch, pinchStart, pinchMove } = setUp();
-    pinchStart(100);
-    pinchMove(200);
-    dispatch("touchend", { touches: [touch(0, 250, 200)] });
-    dispatch("touchend", { touches: [] });
-    expect(calls).toEqual([["start"], ["end"]]);
+  it("doesn't report a scale change for a degenerate span", function () {
+    const helper = new TouchManagerHelper();
+    const touch0 = makeTouch(0, 0);
+    const touch1 = makeTouch(1, 200);
+
+    helper.dispatch("touchstart", [touch0], [touch0]);
+    helper.dispatch("touchstart", [touch0, touch1], [touch1]);
+
+    // Set a 160px scale baseline.
+    const moved0 = makeTouch(0, 20);
+    const moved1 = makeTouch(1, 180);
+    helper.dispatch("touchmove", [moved0, moved1], [moved0, moved1]);
+    expect(helper.pinchings).toEqual([]);
+
+    // Ignore a zero span.
+    const merged0 = makeTouch(0, 110);
+    const merged1 = makeTouch(1, 110);
+    helper.dispatch("touchmove", [merged0, merged1], [merged0, merged1]);
+    expect(helper.pinchings).toEqual([]);
+
+    // Resume from the 160px baseline.
+    const spread0 = makeTouch(0, 20);
+    const spread1 = makeTouch(1, 220);
+    helper.dispatch("touchmove", [spread0, spread1], [spread0, spread1]);
+    expect(helper.pinchings.length).toEqual(1);
+    const { prevDistance, distance } = helper.pinchings[0];
+    expect([prevDistance, distance]).toEqual([160, 200]);
+
+    helper.destroy();
   });
 
-  it("ends a pinch whose touchend was lost when a new touch starts, so that taps work again", function () {
-    const { calls, dispatch, pinchStart, pinchMove } = setUp();
-    pinchStart(100);
-    pinchMove(200);
-    // The touched node was removed from the document meanwhile: the touchend
-    // events never bubble up to the container.
+  it("keeps pinching when the tracked pair changes", function () {
+    const helper = new TouchManagerHelper();
+    const { MIN_TOUCH_DISTANCE_TO_PINCH: minDistance } = helper.manager;
+    const touch0 = makeTouch(0, 0);
+    const touch1 = makeTouch(1, 200);
 
-    // A tap: the pinch's capture listeners still stop its pointerdown, which
-    // comes before its touchstart...
-    expect(dispatch("pointerdown", { pointerType: "touch" }).defaultPrevented)
-      .withContext("pointerdown")
-      .toEqual(true);
-    dispatch("touchstart", { touches: [touch(0, 50, 50)] });
-    // ... which ends the pinch (upstream waited for another pinch to end).
-    expect(calls).toEqual([["start"], ["end"]]);
-    expect(dispatch("pointerup", { pointerType: "touch" }).defaultPrevented)
-      .withContext("pointerup")
-      .toEqual(false);
-    dispatch("touchend", { touches: [] });
+    helper.dispatch("touchstart", [touch0], [touch0]);
+    helper.dispatch("touchstart", [touch0, touch1], [touch1]);
 
-    // The next tap goes through untouched.
-    expect(dispatch("pointerdown", { pointerType: "touch" }).defaultPrevented)
-      .withContext("next pointerdown")
-      .toEqual(false);
-    dispatch("touchstart", { touches: [touch(0, 60, 60)] });
-    expect(dispatch("pointerup", { pointerType: "touch" }).defaultPrevented)
-      .withContext("next pointerup")
-      .toEqual(false);
-    expect(calls).toEqual([["start"], ["end"]]);
+    // Past the dead zone: the first move only re-baselines...
+    const spread1 = pair(400);
+    helper.dispatch("touchmove", spread1, spread1);
+    expect(helper.pinchings).toEqual([]);
+
+    // ...and the second one is reported, hence pinching is in progress.
+    const spread2 = pair(600);
+    helper.dispatch("touchmove", spread2, spread2);
+    expect(helper.pinchings.length).toEqual(1);
+
+    // A third finger lands and is lifted right away.
+    const touch2 = makeTouch(2, 500, 400);
+    helper.dispatch("touchstart", [...spread2, touch2], [touch2]);
+    helper.dispatch("touchend", spread2, [touch2]);
+
+    // The pinch is still in progress, hence a move well inside the dead zone is
+    // still reported instead of having to earn it all over again.
+    const nudge = minDistance / 2;
+    const spread3 = pair(600 + nudge);
+    helper.dispatch("touchmove", spread3, spread3);
+    expect(helper.pinchings.length).toEqual(2);
+    expect(helper.pinchings[1].prevDistance).toEqual(600);
+    expect(helper.pinchings[1].distance).toBeCloseTo(600 + nudge);
+
+    helper.destroy();
   });
 
-  it("cancels every two-finger touch by default", function () {
-    const { pinchStart, pinchMove } = setUp();
-    expect(pinchStart(100).defaultPrevented)
-      .withContext("touchstart")
-      .toEqual(true);
-    expect(pinchMove(100, [320, 240]).defaultPrevented)
-      .withContext("pan")
-      .toEqual(true);
+  it("doesn't keep pinching into the next gesture", function () {
+    const helper = new TouchManagerHelper();
+    const { MIN_TOUCH_DISTANCE_TO_PINCH: minDistance } = helper.manager;
+    const touch0 = makeTouch(0, 0);
+    const touch1 = makeTouch(1, 200);
+
+    helper.dispatch("touchstart", [touch0], [touch0]);
+    helper.dispatch("touchstart", [touch0, touch1], [touch1]);
+    const spread1 = pair(400);
+    const spread2 = pair(600);
+    helper.dispatch("touchmove", spread1, spread1);
+    helper.dispatch("touchmove", spread2, spread2);
+    expect(helper.pinchings.length).toEqual(1);
+
+    // A third finger breaks the pair, and then everything is lifted.
+    const touch2 = makeTouch(2, 500, 400);
+    helper.dispatch("touchstart", [...spread2, touch2], [touch2]);
+    helper.dispatch("touchend", [touch0], [...spread2.slice(1), touch2]);
+    helper.dispatch("touchend", [], [touch0]);
+    expect(helper.pinchEnds).toEqual(1);
+
+    // The next gesture must earn the dead zone again.
+    const next0 = makeTouch(3, 0);
+    const next1 = makeTouch(4, 200);
+    helper.dispatch("touchstart", [next0], [next0]);
+    helper.dispatch("touchstart", [next0, next1], [next1]);
+    helper.dispatch(
+      "touchmove",
+      [next0, makeTouch(4, 200 + minDistance / 2)],
+      []
+    );
+    expect(helper.pinchings.length).toEqual(1);
+
+    helper.destroy();
   });
 
-  it("leaves two-finger pans to the browser with allowTwoFingerPan", function () {
-    const { manager, calls, dispatch, pinchStart, pinchMove } = setUp({
-      allowTwoFingerPan: true,
+  it("ends the gesture in flight when destroyed", function () {
+    const helper = new TouchManagerHelper();
+    const touch0 = makeTouch(0, 100);
+    const touch1 = makeTouch(1, 300);
+
+    helper.dispatch("touchstart", [touch0], [touch0]);
+    helper.dispatch("touchstart", [touch0, touch1], [touch1]);
+    expect(helper.pinchStarts).toEqual(1);
+    expect(helper.pinchEnds).toEqual(0);
+
+    // Destroy the manager while both touches are active.
+    helper.manager.destroy();
+    expect(helper.pinchEnds).toEqual(1);
+
+    // A later `touchend` must not call `onPinchEnd` again.
+    helper.dispatch("touchend", [], [touch0, touch1]);
+    expect(helper.pinchEnds).toEqual(1);
+
+    helper.destroy();
+  });
+
+  it("pans when both fingers move together", function () {
+    const helper = new TouchManagerHelper();
+    const touch0 = makeTouch(0, 100, 100);
+    const touch1 = makeTouch(1, 300, 100);
+
+    helper.dispatch("touchstart", [touch0], [touch0]);
+    helper.dispatch("touchstart", [touch0, touch1], [touch1]);
+
+    const moved0 = makeTouch(0, 120, 130);
+    const moved1 = makeTouch(1, 320, 130);
+    helper.dispatch("touchmove", [moved0, moved1], [moved0, moved1]);
+
+    expect(helper.pannings).toEqual([[20, 30]]);
+    expect(helper.pinchings).toEqual([]);
+    expect(helper.pinchStarts).toEqual(1);
+
+    helper.destroy();
+  });
+
+  it("pans, without zooming, inside the dead zone", function () {
+    const helper = new TouchManagerHelper();
+    const { MIN_TOUCH_DISTANCE_TO_PINCH: minDistance } = helper.manager;
+    expect(minDistance).toBeGreaterThan(0);
+    const touches = pair(200);
+
+    helper.dispatch("touchstart", [touches[0]], [touches[0]]);
+    helper.dispatch("touchstart", touches, [touches[1]]);
+
+    // Moving the midpoint by one pixel adds two pixels to the allowance.
+    const nearly = pair(200 + minDistance - 1, 101);
+    helper.dispatch("touchmove", nearly, nearly);
+    expect(helper.pinchings).toEqual([]);
+    expect(helper.pannings.length).toEqual(1);
+
+    // The original distance baseline lets this move cross the threshold.
+    const past = pair(200 + minDistance + 5, 102);
+    helper.dispatch("touchmove", past, past);
+    expect(helper.pinchings).toEqual([]);
+    expect(helper.pannings.length).toEqual(2);
+
+    const further = pair(200 + minDistance + 25, 103);
+    helper.dispatch("touchmove", further, further);
+    expect(helper.pinchings.length).toEqual(1);
+    expect(
+      helper.pinchings[0].distance - helper.pinchings[0].prevDistance
+    ).toEqual(20);
+
+    helper.destroy();
+  });
+
+  it("pans, without zooming, inside the dead zone while pinching", function () {
+    const helper = new TouchManagerHelper();
+    const {
+      MIN_TOUCH_DISTANCE_TO_PINCH: minDistance,
+      MIN_TOUCH_DISTANCE_TO_SCALE: minScaleDistance,
+    } = helper.manager;
+    expect(minScaleDistance).toBeGreaterThan(0);
+    expect(minScaleDistance).toBeLessThan(minDistance);
+    const touches = pair(200);
+
+    helper.dispatch("touchstart", [touches[0]], [touches[0]]);
+    helper.dispatch("touchstart", touches, [touches[1]]);
+
+    // Start pinching; the first scale update is skipped.
+    const baselineSpan = 200 + minDistance + 1;
+    const spread = pair(baselineSpan);
+    helper.dispatch("touchmove", spread, spread);
+    expect(helper.pinchings).toEqual([]);
+    expect(helper.pannings).toEqual([]);
+
+    // Alternate sub-threshold span changes while moving one pixel at a time.
+    for (let i = 1; i <= 4; i++) {
+      const jittered = pair(
+        baselineSpan + (i % 2 ? minScaleDistance / 2 : 0),
+        100 + i
+      );
+      helper.dispatch("touchmove", jittered, jittered);
+    }
+    expect(helper.pinchings).toEqual([]);
+    expect(helper.pannings).toEqual([
+      [1, 0],
+      [1, 0],
+      [1, 0],
+      [1, 0],
+    ]);
+
+    // The retained span baseline lets a larger change zoom.
+    const past = pair(baselineSpan + minScaleDistance + 20, 105);
+    helper.dispatch("touchmove", past, past);
+    expect(helper.pinchings.length).toEqual(1);
+    expect(
+      helper.pinchings[0].distance - helper.pinchings[0].prevDistance
+    ).toEqual(minScaleDistance + 20);
+
+    helper.destroy();
+  });
+
+  it("doesn't start pinching when the fingers are sampled one at a time", function () {
+    const helper = new TouchManagerHelper();
+    const { MIN_TOUCH_DISTANCE_TO_PINCH: minDistance } = helper.manager;
+    const touches = pair(200);
+
+    helper.dispatch("touchstart", [touches[0]], [touches[0]]);
+    helper.dispatch("touchstart", touches, [touches[1]]);
+
+    // Report each step of a rigid translation one contact at a time.
+    const step = minDistance + 5;
+    const [{ clientX: x0 }, { clientX: x1 }] = touches;
+    for (let i = 1; i <= 4; i++) {
+      const lagging = [
+        makeTouch(0, x0 + i * step),
+        makeTouch(1, x1 + (i - 1) * step),
+      ];
+      helper.dispatch("touchmove", lagging, [lagging[0]]);
+      const caughtUp = [
+        makeTouch(0, x0 + i * step),
+        makeTouch(1, x1 + i * step),
+      ];
+      helper.dispatch("touchmove", caughtUp, [caughtUp[1]]);
+    }
+
+    expect(helper.pinchings).toEqual([]);
+    expect(helper.pannings.reduce((sum, [dx]) => sum + dx, 0)).toEqual(
+      4 * step
+    );
+
+    helper.destroy();
+  });
+
+  it("un-latches a pinch started by a finger sampled late", function () {
+    const helper = new TouchManagerHelper();
+    const { MIN_TOUCH_DISTANCE_TO_PINCH: minDistance } = helper.manager;
+    const touches = pair(200);
+
+    helper.dispatch("touchstart", [touches[0]], [touches[0]]);
+    helper.dispatch("touchstart", touches, [touches[1]]);
+
+    // Leave the second contact two samples behind, so the cumulative span
+    // change exceeds the per-event allowance.
+    const step = minDistance + 5;
+    const [{ clientX: x0 }, { clientX: x1 }] = touches;
+    for (let i = 1; i <= 2; i++) {
+      const lagging = [makeTouch(0, x0 + i * step), makeTouch(1, x1)];
+      helper.dispatch("touchmove", lagging, [lagging[0]]);
+    }
+    expect(helper.pinchings).toEqual([]);
+
+    // Catching up reverses the span by twice the midpoint movement, so the
+    // tentative pinch is discarded.
+    const caughtUp = [makeTouch(0, x0 + 2 * step), makeTouch(1, x1 + 2 * step)];
+    helper.dispatch("touchmove", caughtUp, [caughtUp[1]]);
+    const next = [makeTouch(0, x0 + 3 * step), makeTouch(1, x1 + 2 * step)];
+    helper.dispatch("touchmove", next, [next[0]]);
+
+    expect(helper.pinchings).toEqual([]);
+    expect(helper.pannings.length).toEqual(4);
+
+    helper.destroy();
+  });
+
+  it("reports the previous midpoint, in client coordinates, as the origin", function () {
+    const helper = new TouchManagerHelper();
+    const touch0 = makeTouch(0, 0, 500);
+    const touch1 = makeTouch(1, 200, 500);
+
+    helper.dispatch("touchstart", [touch0], [touch0]);
+    helper.dispatch("touchstart", [touch0, touch1], [touch1]);
+
+    // Spread the fingers past the dead zone, to start pinching.
+    const spread0 = makeTouch(0, -100, 500);
+    const spread1 = makeTouch(1, 300, 500);
+    helper.dispatch("touchmove", [spread0, spread1], [spread0, spread1]);
+    expect(helper.pinchings).toEqual([]);
+
+    // Spread them further, while also translating them by (10, 20).
+    const further0 = makeTouch(0, -190, 520);
+    const further1 = makeTouch(1, 410, 520);
+    helper.dispatch("touchmove", [further0, further1], [further0, further1]);
+
+    expect(helper.pinchings.length).toEqual(1);
+    const { origin, panX, panY } = helper.pinchings[0];
+    // A screen-coordinate origin would be off by SCREEN_OFFSET.
+    expect(origin).toEqual([100, 500]);
+    expect([panX, panY]).toEqual([10, 20]);
+
+    helper.destroy();
+  });
+
+  it("doesn't act on a non-cancelable touchmove", function () {
+    const helper = new TouchManagerHelper();
+    const touch0 = makeTouch(0, 0);
+    const touch1 = makeTouch(1, 200);
+
+    helper.dispatch("touchstart", [touch0], [touch0]);
+    helper.dispatch("touchstart", [touch0, touch1], [touch1]);
+
+    // Ignore moves that PDF.js cannot claim with `preventDefault()`, even when
+    // they both translate the fingers and spread them past the dead zone.
+    const spread1 = makeTouch(1, 400, 30);
+    helper.dispatch("touchmove", [touch0, spread1], [spread1], {
+      cancelable: false,
     });
-    const threshold = manager.MIN_TOUCH_DISTANCE_TO_PINCH;
-    // Not cancelled until it's a pinch, so that the browser can scroll.
-    expect(pinchStart(100).defaultPrevented)
-      .withContext("touchstart")
-      .toEqual(false);
-    expect(pinchMove(100 + threshold / 2, [320, 240]).defaultPrevented)
-      .withContext("pan")
-      .toEqual(false);
-    expect(calls).toEqual([["start"]]);
+    const spread2 = makeTouch(1, 600, 60);
+    helper.dispatch("touchmove", [touch0, spread2], [spread2], {
+      cancelable: false,
+    });
 
-    // A pinch: cancelled from the move that sets it off.
-    expect(pinchMove(100 + threshold + 10).defaultPrevented)
-      .withContext("pinch start")
-      .toEqual(true);
-    expect(pinchMove(150 + threshold).defaultPrevented)
-      .withContext("pinch")
-      .toEqual(true);
-    // A move the browser already scrolls with can't be: it still zooms, and
-    // isn't cancelled in vain (Chrome would log a warning).
-    const uncancelable = pinchMove(200 + threshold, [300, 200], false);
-    expect(uncancelable.preventDefaultCalls).toEqual(0);
-    // Its touchend neither.
-    const touchEnd = dispatch("touchend", { cancelable: false, touches: [] });
-    expect(touchEnd.preventDefaultCalls).toEqual(0);
-    expect(calls.map(([name]) => name)).toEqual([
-      "start",
-      "pinching",
-      "pinching",
-      "end",
+    expect(helper.pannings).toEqual([]);
+    expect(helper.pinchings).toEqual([]);
+
+    helper.destroy();
+  });
+
+  it("takes the gesture back when the events are cancelable again", function () {
+    const helper = new TouchManagerHelper();
+    const touch0 = makeTouch(0, 100, 100);
+    const touch1 = makeTouch(1, 300, 100);
+
+    helper.dispatch("touchstart", [touch0], [touch0]);
+    helper.dispatch("touchstart", [touch0, touch1], [touch1]);
+
+    const moved0 = makeTouch(0, 120, 130);
+    const moved1 = makeTouch(1, 320, 130);
+    helper.dispatch("touchmove", [moved0, moved1], [moved0, moved1], {
+      cancelable: false,
+    });
+
+    // Re-baseline when the event becomes cancelable again.
+    const back0 = makeTouch(0, 140, 160);
+    const back1 = makeTouch(1, 340, 160);
+    helper.dispatch("touchmove", [back0, back1], [back0, back1]);
+    expect(helper.pannings).toEqual([]);
+
+    // The next delta is relative to the new baseline.
+    const next0 = makeTouch(0, 145, 170);
+    const next1 = makeTouch(1, 345, 170);
+    helper.dispatch("touchmove", [next0, next1], [next0, next1]);
+    expect(helper.pannings).toEqual([[5, 10]]);
+    expect(helper.defaultPrevented).toEqual([false, true, false, true, true]);
+
+    helper.destroy();
+  });
+
+  it("re-baselines the panning when a third finger comes and goes", function () {
+    const helper = new TouchManagerHelper();
+    const touch0 = makeTouch(0, 100, 100);
+    const touch1 = makeTouch(1, 300, 100);
+
+    helper.dispatch("touchstart", [touch0], [touch0]);
+    helper.dispatch("touchstart", [touch0, touch1], [touch1]);
+
+    const moved0 = makeTouch(0, 110, 100);
+    const moved1 = makeTouch(1, 310, 100);
+    helper.dispatch("touchmove", [moved0, moved1], [moved0, moved1]);
+    expect(helper.pannings).toEqual([[10, 0]]);
+
+    // A third finger suspends the two-finger gesture.
+    const touch2 = makeTouch(2, 500, 400);
+    helper.dispatch("touchstart", [moved0, moved1, touch2], [touch2]);
+    const three0 = makeTouch(0, 200, 100);
+    const three1 = makeTouch(1, 400, 100);
+    const threeFingersMove = helper.dispatch(
+      "touchmove",
+      [three0, three1, touch2],
+      [three0, three1]
+    );
+    expect(helper.pannings.length).toEqual(1);
+    // This manager only handles two-finger gestures.
+    expect(threeFingersMove.defaultPrevented).toEqual(false);
+
+    // Resume from the current positions, excluding the three-finger movement.
+    helper.dispatch("touchend", [three0, three1], [touch2]);
+    const last0 = makeTouch(0, 205, 100);
+    const last1 = makeTouch(1, 405, 100);
+    helper.dispatch("touchmove", [last0, last1], [last0, last1]);
+    expect(helper.pannings).toEqual([
+      [10, 0],
+      [5, 0],
     ]);
+
+    helper.destroy();
+  });
+
+  it("behaves as before when onPanning is omitted", function () {
+    // Editors omit onPanning.
+    const helper = new TouchManagerHelper({ onPanning: null });
+    const touch0 = makeTouch(0, 0);
+    const touch1 = makeTouch(1, 200);
+
+    helper.dispatch("touchstart", [touch0], [touch0]);
+    helper.dispatch("touchstart", [touch0, touch1], [touch1]);
+
+    const spread0 = makeTouch(0, -100, 20);
+    const spread1 = makeTouch(1, 300, 20);
+    helper.dispatch("touchmove", [spread0, spread1], [spread0, spread1]);
+    const further0 = makeTouch(0, -150, 40);
+    const further1 = makeTouch(1, 350, 40);
+    helper.dispatch("touchmove", [further0, further1], [further0, further1]);
+
+    expect(helper.pannings).toEqual([]);
+    expect(helper.pinchings.length).toEqual(1);
+    const { prevDistance, distance } = helper.pinchings[0];
+    expect(prevDistance).toEqual(400);
+    expect(distance).toEqual(500);
+
+    helper.destroy();
+  });
+
+  // [minerva] Local specs: the optional `signal`, a gesture whose `touchend`
+  // was lost, and the `allowTwoFingerPan` option.
+  describe("[minerva]", function () {
+    function pointer(helper, type) {
+      const event = Object.assign(new Event(type, { cancelable: true }), {
+        pointerType: "touch",
+      });
+      helper.container.dispatchEvent(event);
+      return event;
+    }
+
+    function startPinch(helper, span = 100) {
+      const [a, b] = pair(span);
+      helper.dispatch("touchstart", [a], [a]);
+      return helper.dispatch("touchstart", [a, b], [b]);
+    }
+
+    it("works without a signal, until destroyed", function () {
+      const helper = new TouchManagerHelper({ signal: undefined });
+      startPinch(helper);
+      expect(helper.pinchStarts).toEqual(1);
+
+      helper.destroy();
+      startPinch(helper);
+      expect(helper.pinchStarts).toEqual(1);
+    });
+
+    it("is still removed when its signal is aborted", function () {
+      const ac = new AbortController();
+      const helper = new TouchManagerHelper({ signal: ac.signal });
+      ac.abort();
+      startPinch(helper);
+      expect(helper.pinchStarts).toEqual(0);
+    });
+
+    it("ends a gesture whose touchend was lost when a new touch starts", function () {
+      const helper = new TouchManagerHelper();
+      startPinch(helper);
+      helper.dispatch("touchmove", pair(200), []);
+      // The touched node was removed from the document meanwhile: the
+      // touchend events never bubble up to the container.
+
+      // A tap: the gesture's capture listeners still stop its pointerdown,
+      // which comes before its touchstart...
+      expect(pointer(helper, "pointerdown").defaultPrevented)
+        .withContext("pointerdown")
+        .toEqual(true);
+      const tap = makeTouch(2, 50, 50);
+      helper.dispatch("touchstart", [tap], [tap]);
+      // ... which ends the gesture (upstream waited for another one to end).
+      expect(helper.pinchEnds).toEqual(1);
+      expect(pointer(helper, "pointerup").defaultPrevented)
+        .withContext("pointerup")
+        .toEqual(false);
+
+      // The next tap goes through untouched.
+      expect(pointer(helper, "pointerdown").defaultPrevented)
+        .withContext("next pointerdown")
+        .toEqual(false);
+      const next = makeTouch(3, 60, 60);
+      helper.dispatch("touchstart", [next], [next]);
+      expect(pointer(helper, "pointerup").defaultPrevented)
+        .withContext("next pointerup")
+        .toEqual(false);
+      expect(helper.pinchStarts).toEqual(1);
+      expect(helper.pinchEnds).toEqual(1);
+    });
+
+    it("ends it too when the new touch reuses an identifier of the gesture's", function () {
+      const helper = new TouchManagerHelper();
+      startPinch(helper);
+      const tap = makeTouch(0, 50, 50);
+      helper.dispatch("touchstart", [tap], [tap]);
+      expect(helper.pinchEnds).toEqual(1);
+    });
+
+    it("keeps a gesture whose fingers are still down when another one lands", function () {
+      const helper = new TouchManagerHelper();
+      startPinch(helper);
+      const third = makeTouch(2, 300);
+      helper.dispatch("touchstart", [...pair(100), third], [third]);
+      expect(helper.pinchEnds).toEqual(0);
+    });
+
+    it("leaves two-finger pans to the browser with allowTwoFingerPan", function () {
+      const helper = new TouchManagerHelper({ allowTwoFingerPan: true });
+      const threshold = helper.manager.MIN_TOUCH_DISTANCE_TO_PINCH;
+      // Not cancelled until it's a pinch, so that the browser can scroll.
+      expect(startPinch(helper).defaultPrevented)
+        .withContext("touchstart")
+        .toEqual(false);
+      expect(helper.dispatch("touchmove", pair(100, 120), []).defaultPrevented)
+        .withContext("pan")
+        .toEqual(false);
+
+      // A pinch: cancelled from the move that sets it off.
+      expect(
+        helper.dispatch("touchmove", pair(110 + threshold, 120), [])
+          .defaultPrevented
+      )
+        .withContext("pinch start")
+        .toEqual(true);
+      expect(
+        helper.dispatch("touchmove", pair(150 + threshold, 120), [])
+          .defaultPrevented
+      )
+        .withContext("pinch")
+        .toEqual(true);
+      expect(helper.pinchings.length).toEqual(1);
+
+      // A move the browser already scrolls with can't be: it still zooms, and
+      // isn't cancelled in vain (Chrome would log a warning). Its touchend
+      // neither.
+      const preventDefault = spyOn(
+        Event.prototype,
+        "preventDefault"
+      ).and.callThrough();
+      helper.dispatch("touchmove", pair(200 + threshold, 120), [], {
+        cancelable: false,
+      });
+      helper.dispatch("touchend", [], pair(200 + threshold, 120), {
+        cancelable: false,
+      });
+      expect(preventDefault).not.toHaveBeenCalled();
+      expect(helper.pinchings.length).toEqual(2);
+      expect(helper.pinchStarts).toEqual(1);
+      expect(helper.pinchEnds).toEqual(1);
+    });
   });
 });

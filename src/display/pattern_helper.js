@@ -13,8 +13,14 @@
  * limitations under the License.
  */
 
+import {
+  BBOX_INIT,
+  FormatError,
+  info,
+  unreachable,
+  Util,
+} from "../shared/util.js";
 import { drawMeshWithGPU, isGPUReady, loadMeshShader } from "./webgpu.js";
-import { FormatError, info, unreachable, Util } from "../shared/util.js";
 import { CanvasNestedDependencyTracker } from "./canvas_dependency_tracker.js";
 import { getCurrentTransform } from "./display_utils.js";
 
@@ -36,6 +42,8 @@ function applyBoundingBox(ctx, bbox) {
 }
 
 class BaseShadingPattern {
+  matrix = null;
+
   constructor() {
     if (
       (typeof PDFJSDev === "undefined" || PDFJSDev.test("TESTING")) &&
@@ -64,7 +72,6 @@ class RadialAxialShadingPattern extends BaseShadingPattern {
     this._p1 = IR[5];
     this._r0 = IR[6];
     this._r1 = IR[7];
-    this.matrix = null;
   }
 
   isOriginBased() {
@@ -171,10 +178,44 @@ class RadialAxialShadingPattern extends BaseShadingPattern {
     return grad;
   }
 
+  /** Rasterize a shading within its device-space bounding box. */
+  _createRasterPattern(ctx, owner, inverse, bbox, transform, transferMaps) {
+    // Limit the temporary canvas to `bbox` (see bug 1722807).
+    const width = Math.ceil(bbox[2] - bbox[0]) || 1;
+    const height = Math.ceil(bbox[3] - bbox[1]) || 1;
+
+    const tmpCanvas = owner.canvasFactory.create(width, height);
+
+    const tmpCtx = tmpCanvas.context;
+    tmpCtx.clearRect(0, 0, width, height);
+    tmpCtx.beginPath();
+    tmpCtx.rect(0, 0, width, height);
+    // Account for the `bbox` origin.
+    tmpCtx.translate(-bbox[0], -bbox[1]);
+    inverse = Util.transform(inverse, [1, 0, 0, 1, bbox[0], bbox[1]]);
+
+    tmpCtx.transform(...transform);
+    applyBoundingBox(tmpCtx, this._bbox);
+
+    if (this.areConic()) {
+      tmpCtx.fillStyle = this._createReversedGradient(tmpCtx);
+      tmpCtx.fill();
+    }
+    tmpCtx.fillStyle = this._createGradient(tmpCtx);
+    tmpCtx.fill();
+    // Apply maps after interpolation by filtering the raster, not the stops.
+    transferMaps?.applyToCanvas(tmpCtx);
+
+    const pattern = ctx.createPattern(tmpCanvas.canvas, "no-repeat");
+    owner.canvasFactory.destroy(tmpCanvas);
+    pattern.setTransform(new DOMMatrix(inverse));
+    return pattern;
+  }
+
   getPattern(ctx, owner, inverse, pathType) {
-    let pattern;
+    const transferMaps = owner.current.transferMapsFallback;
     if (pathType === PathType.STROKE || pathType === PathType.FILL) {
-      if (this.isOriginBased()) {
+      if (this.isOriginBased() && !transferMaps) {
         let transf = Util.transform(inverse, owner.baseTransform);
         if (this.matrix) {
           transf = Util.transform(transf, this.matrix);
@@ -204,65 +245,42 @@ class RadialAxialShadingPattern extends BaseShadingPattern {
         pathType,
         getCurrentTransform(ctx)
       ) || [0, 0, 0, 0];
-      // Create a canvas that is only as big as the current path. This doesn't
-      // allow us to cache the pattern, but it generally creates much smaller
-      // canvases and saves memory use. See bug 1722807 for an example.
-      const width = Math.ceil(ownerBBox[2] - ownerBBox[0]) || 1;
-      const height = Math.ceil(ownerBBox[3] - ownerBBox[1]) || 1;
-
-      const tmpCanvas = owner.canvasFactory.create(width, height);
-
-      const tmpCtx = tmpCanvas.context;
-      tmpCtx.clearRect(0, 0, tmpCtx.canvas.width, tmpCtx.canvas.height);
-      tmpCtx.beginPath();
-      tmpCtx.rect(0, 0, tmpCtx.canvas.width, tmpCtx.canvas.height);
-      // Non shading fill patterns are positioned relative to the base transform
-      // (usually the page's initial transform), but we may have created a
-      // smaller canvas based on the path, so we must account for the shift.
-      tmpCtx.translate(-ownerBBox[0], -ownerBBox[1]);
-      inverse = Util.transform(inverse, [
-        1,
-        0,
-        0,
-        1,
-        ownerBBox[0],
-        ownerBBox[1],
-      ]);
-
-      tmpCtx.transform(...owner.baseTransform);
-      if (this.matrix) {
-        tmpCtx.transform(...this.matrix);
-      }
-      applyBoundingBox(tmpCtx, this._bbox);
-
-      if (this.areConic()) {
-        tmpCtx.fillStyle = this._createReversedGradient(tmpCtx);
-        tmpCtx.fill();
-      }
-      tmpCtx.fillStyle = this._createGradient(tmpCtx);
-      tmpCtx.fill();
-
-      pattern = ctx.createPattern(tmpCanvas.canvas, "no-repeat");
-      owner.canvasFactory.destroy(tmpCanvas);
-      const domMatrix = new DOMMatrix(inverse);
-      pattern.setTransform(domMatrix);
-    } else {
-      // Shading fills are applied relative to the current matrix which is also
-      // how canvas gradients work, so there's no need to do anything special
-      // here.
-      if (this.areConic()) {
-        // Draw the reversed gradient first so the normal gradient can
-        // correctly overlay it (see _isCircleCenterOutside for details).
-        ctx.save();
-        applyBoundingBox(ctx, this._bbox);
-        ctx.fillStyle = this._createReversedGradient(ctx);
-        ctx.fillRect(-1e10, -1e10, 2e10, 2e10);
-        ctx.restore();
-      }
-      applyBoundingBox(ctx, this._bbox);
-      pattern = this._createGradient(ctx);
+      // Fill and stroke patterns use the owner's base transform.
+      const transform = this.matrix
+        ? Util.transform(owner.baseTransform, this.matrix)
+        : owner.baseTransform;
+      return this._createRasterPattern(
+        ctx,
+        owner,
+        inverse,
+        ownerBBox,
+        transform,
+        transferMaps
+      );
     }
-    return pattern;
+
+    // Direct gradients work unless the maps require a raster.
+    if (transferMaps && inverse) {
+      return this._createRasterPattern(
+        ctx,
+        owner,
+        inverse,
+        owner.current.clipBox,
+        getCurrentTransform(ctx),
+        transferMaps
+      );
+    }
+    if (this.areConic()) {
+      // Draw the reversed gradient first so the normal gradient can
+      // correctly overlay it (see _isCircleCenterOutside for details).
+      ctx.save();
+      applyBoundingBox(ctx, this._bbox);
+      ctx.fillStyle = this._createReversedGradient(ctx);
+      ctx.fillRect(-1e10, -1e10, 2e10, 2e10);
+      ctx.restore();
+    }
+    applyBoundingBox(ctx, this._bbox);
+    return this._createGradient(ctx);
   }
 }
 
@@ -381,13 +399,17 @@ class MeshShadingPattern extends BaseShadingPattern {
     this._bounds = IR[5];
     this._bbox = IR[6];
     this._background = IR[7];
-    this.matrix = null;
     // Pre-compile the mesh pipeline now that we know GPU-renderable content
     // is present; no-op if the GPU is not available or already compiled.
     loadMeshShader();
   }
 
-  _createMeshCanvas(combinedScale, backgroundColor, canvasFactory) {
+  _createMeshCanvas(
+    combinedScale,
+    backgroundColor,
+    canvasFactory,
+    transferMaps = null
+  ) {
     // we will increase scale on some weird factor to let antialiasing take
     // care of "rough" edges
     const EXPECTED_SCALE = 1.1;
@@ -466,6 +488,8 @@ class MeshShadingPattern extends BaseShadingPattern {
       }
       tmpCanvas.context.putImageData(data, BORDER_SIZE, BORDER_SIZE);
     }
+    // Filter the raster when using the software fallback.
+    transferMaps?.applyToCanvas(tmpCanvas.context);
 
     return {
       canvas: tmpCanvas.canvas,
@@ -501,7 +525,8 @@ class MeshShadingPattern extends BaseShadingPattern {
     const temporaryPatternCanvas = this._createMeshCanvas(
       scale,
       pathType === PathType.SHADING ? null : this._background,
-      owner.canvasFactory
+      owner.canvasFactory,
+      owner.current.transferMapsFallback
     );
 
     if (pathType !== PathType.SHADING) {
@@ -596,15 +621,17 @@ class TilingPattern {
   // Converts clippedBBox from device space to pattern space and stores it
   // as [width, height, offsetX, offsetY] in dims.
   updatePatternDims(clippedBBox, dims) {
-    const inv = Util.inverseTransform(this.patternBaseMatrix);
-    const c1 = [clippedBBox[0], clippedBBox[1]];
-    const c2 = [clippedBBox[2], clippedBBox[3]];
-    Util.applyTransform(c1, inv);
-    Util.applyTransform(c2, inv);
-    dims[0] = Math.abs(c2[0] - c1[0]);
-    dims[1] = Math.abs(c2[1] - c1[1]);
-    dims[2] = Math.min(c1[0], c2[0]);
-    dims[3] = Math.min(c1[1], c2[1]);
+    // Two diagonal corners aren't enough when the pattern matrix is rotated.
+    const bbox = BBOX_INIT.slice();
+    Util.axialAlignedBoundingBox(
+      clippedBBox,
+      Util.inverseTransform(this.patternBaseMatrix),
+      bbox
+    );
+    dims[0] = bbox[2] - bbox[0];
+    dims[1] = bbox[3] - bbox[1];
+    dims[2] = bbox[0];
+    dims[3] = bbox[1];
   }
 
   // Renders the tile operators onto a fresh canvas and returns it.
@@ -617,6 +644,8 @@ class TilingPattern {
       opIdx
     );
     graphics.groupLevel = owner.groupLevel;
+    // Inherit the owner's fallback while rendering the tile.
+    graphics.current.transferMapsFallback = owner.current.transferMapsFallback;
 
     this.setFillAndStrokeStyleToContext(graphics, this.paintType, this.color);
 
@@ -660,52 +689,55 @@ class TilingPattern {
       );
     }
 
-    owner.save();
-    if (useEOFill) {
-      owner.ctx.clip(path, "evenodd");
-    } else {
-      owner.ctx.clip(path);
-    }
-    // Position tile (n, m) in device space; the clip above is unaffected
-    // by setTransform.
-    owner.ctx.setTransform(...this.patternBaseMatrix);
-    owner.ctx.translate(n * this.xstep, m * this.ystep);
-    if (
-      this.needsIsolation ||
-      owner.ctx.globalAlpha !== 1 ||
-      owner.ctx.globalCompositeOperation !== "source-over" ||
-      owner.inSMaskMode
-    ) {
-      const bboxWidth = x1 - x0;
-      const bboxHeight = y1 - y0;
-      const [combinedScaleX, combinedScaleY] = this._getCombinedScales();
-      const dimx = this.getSizeAndScale(
-        bboxWidth,
-        this.ctx.canvas.width,
-        combinedScaleX
-      );
-      const dimy = this.getSizeAndScale(
-        bboxHeight,
-        this.ctx.canvas.height,
-        combinedScaleY
-      );
-      // Isolate blend modes from the main canvas.
-      const tmpCanvas = this._renderTileCanvas(owner, opIdx, dimx, dimy);
-      owner.ctx.drawImage(tmpCanvas.canvas, x0, y0, bboxWidth, bboxHeight);
-      owner.canvasFactory.destroy(tmpCanvas);
-    } else {
-      // No blend modes or transparency: render the tile directly onto owner.
-      this.setFillAndStrokeStyleToContext(owner, this.paintType, this.color);
-      this.clipBbox(owner, x0, y0, x1, y1);
-      owner.baseTransformStack.push(owner.baseTransform);
-      owner.baseTransform = getCurrentTransform(owner.ctx);
-      owner.executeOperatorList(this.operatorList);
-      owner.baseTransform = owner.baseTransformStack.pop();
-    }
+    try {
+      owner.save();
+      if (useEOFill) {
+        owner.ctx.clip(path, "evenodd");
+      } else {
+        owner.ctx.clip(path);
+      }
+      // Changing the transform leaves the clip in device space.
+      owner.ctx.setTransform(...this.patternBaseMatrix);
+      owner.ctx.translate(n * this.xstep, m * this.ystep);
+      if (
+        this.needsIsolation ||
+        owner.ctx.globalAlpha !== 1 ||
+        owner.ctx.globalCompositeOperation !== "source-over" ||
+        owner.inSMaskMode
+      ) {
+        const bboxWidth = x1 - x0;
+        const bboxHeight = y1 - y0;
+        const [combinedScaleX, combinedScaleY] = this._getCombinedScales();
+        const dimx = this.getSizeAndScale(
+          bboxWidth,
+          this.ctx.canvas.width,
+          combinedScaleX
+        );
+        const dimy = this.getSizeAndScale(
+          bboxHeight,
+          this.ctx.canvas.height,
+          combinedScaleY
+        );
+        // Composite the tile as a single image.
+        const tmpCanvas = this._renderTileCanvas(owner, opIdx, dimx, dimy);
+        owner.ctx.drawImage(tmpCanvas.canvas, x0, y0, bboxWidth, bboxHeight);
+        owner.canvasFactory.destroy(tmpCanvas);
+      } else {
+        // Render directly when isolation is unnecessary.
+        owner.resetGraphicsState();
+        this.setFillAndStrokeStyleToContext(owner, this.paintType, this.color);
+        this.clipBbox(owner, x0, y0, x1, y1);
+        owner.baseTransformStack.push(owner.baseTransform);
+        owner.baseTransform = getCurrentTransform(owner.ctx);
+        owner.executeOperatorList(this.operatorList);
+        owner.baseTransform = owner.baseTransformStack.pop();
+      }
 
-    owner.restore();
-    if (dependencyTracker) {
-      owner.dependencyTracker = dependencyTracker;
+      owner.restore();
+    } finally {
+      if (dependencyTracker) {
+        owner.dependencyTracker = dependencyTracker;
+      }
     }
   }
 
@@ -807,24 +839,52 @@ class TilingPattern {
       const ySize = dimy2.size;
       const tmpCanvas2 = owner.canvasFactory.create(xSize, ySize);
       const tmpCtx2 = tmpCanvas2.context;
-      const ii = redrawHorizontally ? Math.floor(width / xstep) : 0;
-      const jj = redrawVertically ? Math.floor(height / ystep) : 0;
+      // Source rectangles outside the image contribute no pixels.
+      const ii = redrawHorizontally
+        ? Math.min(Math.floor(width / xstep), Math.ceil(image.width / xSize))
+        : 0;
+      const jj = redrawVertically
+        ? Math.min(Math.floor(height / ystep), Math.ceil(image.height / ySize))
+        : 0;
 
-      // Draw the overlapping parts of the original tile on the new tile.
-      for (let i = 0; i <= ii; i++) {
-        for (let j = 0; j <= jj; j++) {
-          tmpCtx2.drawImage(
+      // Fold rows, then columns, to avoid drawing every offset pair.
+      // Descending indices draw the origin tile last.
+      let rowSource = image;
+      let bandCanvas = null;
+      if (redrawVertically) {
+        bandCanvas = owner.canvasFactory.create(image.width, ySize);
+        const bandCtx = bandCanvas.context;
+        for (let j = jj; j >= 0; j--) {
+          bandCtx.drawImage(
             image,
-            xSize * i,
+            0,
             ySize * j,
-            xSize,
+            image.width,
             ySize,
             0,
             0,
-            xSize,
+            image.width,
             ySize
           );
         }
+        rowSource = bandCanvas.canvas;
+      }
+
+      for (let i = ii; i >= 0; i--) {
+        tmpCtx2.drawImage(
+          rowSource,
+          xSize * i,
+          0,
+          xSize,
+          ySize,
+          0,
+          0,
+          xSize,
+          ySize
+        );
+      }
+      if (bandCanvas) {
+        owner.canvasFactory.destroy(bandCanvas);
       }
       owner.canvasFactory.destroy(tmpCanvas);
       return {
@@ -877,23 +937,25 @@ class TilingPattern {
   }
 
   setFillAndStrokeStyleToContext(graphics, paintType, color) {
-    const context = graphics.ctx,
-      current = graphics.current;
-    current.patternFill = current.patternStroke = false;
     switch (paintType) {
       case PaintType.COLORED:
-        const { fillStyle, strokeStyle } = this.ctx;
-        context.fillStyle = current.fillColor = fillStyle;
-        context.strokeStyle = current.strokeColor = strokeStyle;
+        // The cell starts from the initial graphics state of its parent
+        // content stream (PDF 32000-1, 8.7.3.1), hence black and not the
+        // colours in effect when the pattern was selected.
+        color = "#000000";
         break;
       case PaintType.UNCOLORED:
-        context.fillStyle = context.strokeStyle = color;
-        // Set color needed by image masks (fixes issues 3226 and 8741).
-        current.fillColor = current.strokeColor = color;
         break;
       default:
         throw new FormatError(`Unsupported paint type: ${paintType}`);
     }
+    const { ctx, current } = graphics;
+    current.patternFill = current.patternStroke = false;
+    // Pre-transfer solid colors in fallback mode.
+    ctx.fillStyle = ctx.strokeStyle =
+      current.transferMapsFallback?.applyToColor(color) ?? color;
+    // Also needed by image masks (fixes issues 3226 and 8741).
+    current.fillColor = current.strokeColor = color;
   }
 
   isModifyingCurrentTransform() {

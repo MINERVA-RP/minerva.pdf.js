@@ -19,6 +19,7 @@ import {
   PS_VALUE_TYPE,
   PSStackToTree,
 } from "./ast.js";
+import { stringToBytes } from "../../shared/util.js";
 import { TOKEN } from "./lexer.js";
 
 // Wasm opcodes — https://webassembly.github.io/spec/core/binary/instructions.html
@@ -61,6 +62,12 @@ const OP = {
   f64_max: 0xa5,
   f64_convert_i32_s: 0xb7,
   f64_store: 0x39,
+  prefix_fc: 0xfc,
+};
+
+// 0xfc-prefixed opcodes.
+const FC_OP = {
+  i32_trunc_sat_f64_u: 0x03,
 };
 
 // https://webassembly.github.io/spec/core/binary/types.html#binary-comptype
@@ -98,7 +105,7 @@ function unsignedLEB128(n) {
 }
 
 function encodeASCIIString(s) {
-  return [...unsignedLEB128(s.length), ...Array.from(s, c => c.charCodeAt(0))];
+  return [...unsignedLEB128(s.length), ...stringToBytes(s)];
 }
 
 function section(id, data) {
@@ -283,6 +290,21 @@ class PsWasmCompiler {
     } while (n !== 0);
   }
 
+  // `i32.const` immediates are signed LEB128 (Wasm spec), so they must be
+  // emitted with sign extension — the unsigned encoder mis-encodes any value
+  // whose final 7-bit group has bit 0x40 set (e.g. 64 → 0x40 → decoded as −64).
+  _emitSLEB128(n) {
+    for (;;) {
+      const b = n & 0x7f;
+      n >>= 7; // arithmetic shift keeps the sign bit
+      if ((n === 0 && (b & 0x40) === 0) || (n === -1 && (b & 0x40) !== 0)) {
+        this._code.push(b);
+        return;
+      }
+      this._code.push(b | 0x80);
+    }
+  }
+
   _emitF64Const(value) {
     this._code.push(OP.f64_const);
     PsWasmCompiler.#f64View.setFloat64(0, value, true /* little-endian */);
@@ -304,6 +326,20 @@ class PsWasmCompiler {
   _emitLocalTee(idx) {
     this._code.push(OP.local_tee);
     this._emitULEB128(idx);
+  }
+
+  // JS `x | 0`: wrap to 32 bits; non-finite values become 0.
+  _emitToInt32() {
+    const code = this._code;
+    const local = this._allocLocal();
+    code.push(OP.f64_trunc);
+    this._emitLocalTee(local);
+    this._emitLocalGet(local);
+    this._emitF64Const(2 ** -32);
+    code.push(OP.f64_mul, OP.f64_floor);
+    this._emitF64Const(2 ** 32);
+    code.push(OP.f64_mul, OP.f64_sub, OP.prefix_fc, FC_OP.i32_trunc_sat_f64_u);
+    this._releaseLocal(local);
   }
 
   // Tree node compilation
@@ -410,13 +446,8 @@ class PsWasmCompiler {
         if (!this._compileNode(node.operand)) {
           return false;
         }
-        code.push(
-          OP.i32_trunc_f64_s,
-          OP.i32_const,
-          0x7f,
-          OP.i32_xor,
-          OP.f64_convert_i32_s
-        );
+        this._emitToInt32();
+        code.push(OP.i32_const, 0x7f, OP.i32_xor, OP.f64_convert_i32_s);
         return true;
       }
       // Unknown type — cannot safely choose boolean or bitwise NOT.
@@ -452,8 +483,8 @@ class PsWasmCompiler {
         code.push(OP.f64_trunc);
         break;
       case TOKEN.cvi:
-        // Truncate toward zero, keep as f64.
-        code.push(OP.i32_trunc_f64_s, OP.f64_convert_i32_s);
+        this._emitToInt32();
+        code.push(OP.f64_convert_i32_s);
         break;
       case TOKEN.cvr:
         // No-op: already f64.
@@ -476,10 +507,7 @@ class PsWasmCompiler {
     // Returns 0 when divisor == 0 (IEEE 754 gives ±Inf/NaN; pdfium returns 0).
     const tmp = this._allocLocal();
     try {
-      if (!this._compileNode(second)) {
-        return false;
-      }
-      if (!this._compileNode(first)) {
+      if (!this._compileNode(second) || !this._compileNode(first)) {
         return false;
       }
       const code = this._code;
@@ -500,10 +528,7 @@ class PsWasmCompiler {
     // Same select pattern as _compileSafeDivNode with an extra f64_trunc.
     const tmp = this._allocLocal();
     try {
-      if (!this._compileNode(second)) {
-        return false;
-      }
-      if (!this._compileNode(first)) {
+      if (!this._compileNode(second) || !this._compileNode(first)) {
         return false;
       }
       const code = this._code;
@@ -520,23 +545,24 @@ class PsWasmCompiler {
   }
 
   _compileBitshiftNode(first, second) {
-    if (first.type !== PS_NODE.const || !Number.isInteger(first.value)) {
-      return false;
-    }
-    if (!this._compileNode(second)) {
+    if (
+      first.type !== PS_NODE.const ||
+      !Number.isInteger(first.value) ||
+      !this._compileNode(second)
+    ) {
       return false;
     }
 
     const code = this._code;
-    code.push(OP.i32_trunc_f64_s);
+    this._emitToInt32();
     const shift = first.value;
     if (shift > 0) {
       code.push(OP.i32_const);
-      this._emitULEB128(shift);
+      this._emitSLEB128(shift);
       code.push(OP.i32_shl);
     } else if (shift < 0) {
       code.push(OP.i32_const);
-      this._emitULEB128(-shift);
+      this._emitSLEB128(-shift);
       code.push(OP.i32_shr_s);
     }
     code.push(OP.f64_convert_i32_s);
@@ -544,12 +570,8 @@ class PsWasmCompiler {
   }
 
   _compileModNode(first, second) {
-    // a mod 0 → 0, matching pdfium. Const b=0: a is computed but discarded.
+    // a mod 0 → 0, matching pdfium.
     if (first.type === PS_NODE.const && first.value === 0) {
-      if (!this._compileNode(second)) {
-        return false;
-      }
-      this._code.push(OP.drop);
       this._emitF64Const(0);
       return true;
     }
@@ -599,10 +621,7 @@ class PsWasmCompiler {
   _compileAtanNode(first, second) {
     const localR = this._allocLocal();
     try {
-      if (!this._compileNode(second)) {
-        return false;
-      }
-      if (!this._compileNode(first)) {
+      if (!this._compileNode(second) || !this._compileNode(first)) {
         return false;
       }
 
@@ -627,10 +646,10 @@ class PsWasmCompiler {
   }
 
   _compileBitwiseNode(op, first, second) {
-    if (!this._compileBitwiseOperandI32(second)) {
-      return false;
-    }
-    if (!this._compileBitwiseOperandI32(first)) {
+    if (
+      !this._compileBitwiseOperandI32(second) ||
+      !this._compileBitwiseOperandI32(first)
+    ) {
       return false;
     }
     const code = this._code;
@@ -658,7 +677,7 @@ class PsWasmCompiler {
     if (!this._compileNode(node)) {
       return false;
     }
-    this._code.push(OP.i32_trunc_f64_s);
+    this._emitToInt32();
     return true;
   }
 
@@ -681,13 +700,8 @@ class PsWasmCompiler {
       } finally {
         this._releaseLocal(tmp);
       }
-    } else {
-      if (!this._compileNode(second)) {
-        return false;
-      }
-      if (!this._compileNode(first)) {
-        return false;
-      }
+    } else if (!this._compileNode(second) || !this._compileNode(first)) {
+      return false;
     }
 
     const code = this._code;
@@ -757,11 +771,9 @@ class PsWasmCompiler {
       return this._compileAtanNode(first, second);
     }
 
-    if (op === TOKEN.and || op === TOKEN.or || op === TOKEN.xor) {
-      return this._compileBitwiseNode(op, first, second);
-    }
-
-    return this._compileStandardBinaryNode(op, first, second);
+    return op === TOKEN.and || op === TOKEN.or || op === TOKEN.xor
+      ? this._compileBitwiseNode(op, first, second)
+      : this._compileStandardBinaryNode(op, first, second);
   }
 
   /**
@@ -773,10 +785,7 @@ class PsWasmCompiler {
       // Comparison: leaves i32 directly.
       const wasmOp = PsWasmCompiler.#comparisonToOp.get(node.op);
       if (wasmOp !== undefined) {
-        if (!this._compileNode(node.second)) {
-          return false;
-        }
-        if (!this._compileNode(node.first)) {
+        if (!this._compileNode(node.second) || !this._compileNode(node.first)) {
           return false;
         }
         this._code.push(wasmOp);
@@ -787,10 +796,10 @@ class PsWasmCompiler {
         node.valueType === PS_VALUE_TYPE.boolean &&
         (node.op === TOKEN.and || node.op === TOKEN.or || node.op === TOKEN.xor)
       ) {
-        if (!this._compileNodeAsBoolI32(node.second)) {
-          return false;
-        }
-        if (!this._compileNodeAsBoolI32(node.first)) {
+        if (
+          !this._compileNodeAsBoolI32(node.second) ||
+          !this._compileNodeAsBoolI32(node.first)
+        ) {
           return false;
         }
         switch (node.op) {
@@ -854,7 +863,6 @@ class PsWasmCompiler {
    * Convert the parser AST to a tree, compile each output expression, clamp
    * results to the declared range, store to linear memory, and assemble the
    * Wasm binary.
-   *
    * @param {import("./ast.js").PsProgram} program
    * @returns {Uint8Array|null}  Wasm binary, or null if compilation failed.
    */
@@ -870,7 +878,7 @@ class PsWasmCompiler {
       const min = this._range[i * 2];
       const max = this._range[i * 2 + 1];
       code.push(OP.i32_const);
-      this._emitULEB128(i * 8);
+      this._emitSLEB128(i * 8);
       if (!this._compileNode(outputs[i])) {
         return null;
       }
@@ -947,7 +955,6 @@ class PsWasmCompiler {
  * Parse and compile a PostScript Type 4 function source string into a Wasm
  * binary.  PSStackToTree handles constant folding and algebraic simplifications
  * during the parse-to-tree conversion, so no separate optimizer pass is needed.
- *
  * @param {string} source    – raw PostScript source (decoded PDF stream)
  * @param {number[]} domain  – flat [min0,max0, min1,max1, ...] array
  * @param {number[]} range   – flat [min0,max0, min1,max1, ...] array
@@ -1057,7 +1064,6 @@ function _makeWrapper(exports, nIn, nOut) {
  *
  * Note: synchronous Wasm compilation is only allowed for small modules
  * (< 4 KB in most browsers).  Type 4 functions always qualify.
- *
  * @param {string} source    – raw PostScript source (decoded PDF stream)
  * @param {number[]} domain  – flat [min0,max0, min1,max1, ...] array
  * @param {number[]} range   – flat [min0,max0, min1,max1, ...] array

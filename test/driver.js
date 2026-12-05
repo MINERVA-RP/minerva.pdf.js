@@ -14,6 +14,8 @@
  */
 /* globals pdfjsLib, _pdfjsTestingUtils, pdfjsViewer */
 
+import { fetchAndMergeWorkerCoverage } from "./coverage_utils.js";
+
 const {
   AnnotationLayer,
   AnnotationMode,
@@ -39,6 +41,7 @@ const IMAGE_RESOURCES_PATH = "/web/images/";
 const VIEWER_CSS = "../build/components/pdf_viewer.css";
 const VIEWER_LOCALE = "en-US";
 const WORKER_SRC = "../build/generic/build/pdf.worker.mjs";
+const RENDERER_SRC = "../build/generic/build/pdf.renderer.mjs";
 const RENDER_TASK_ON_CONTINUE_DELAY = 5; // ms
 const SVG_NS = "http://www.w3.org/2000/svg";
 
@@ -92,6 +95,7 @@ async function writeSVG(svgElement, ctx) {
       setTimeout(resolve, 10);
     });
   }
+
   return loadImage(svg_xml, ctx);
 }
 
@@ -148,21 +152,40 @@ async function inlineImages(node, silentErrors = false) {
 async function convertCanvasesToImages(annotationCanvasMap, outputScale) {
   const results = new Map();
   const promises = [];
+  const canvasToImage = (canvas, key) => {
+    const { promise, resolve } = Promise.withResolvers();
+    promises.push(promise);
+    canvas.toBlob(blob => {
+      const image = document.createElement("img");
+      image.classList.add("wasCanvas");
+      image.onload = function () {
+        image.style.width = Math.floor(image.width / outputScale) + "px";
+        resolve();
+      };
+      const canvasName = canvas.getAttribute("data-canvas-name");
+      if (canvasName) {
+        image.setAttribute("data-canvas-name", canvasName);
+        let images = results.get(key);
+        if (!images) {
+          images = [];
+          results.set(key, images);
+        }
+        images.push(image);
+      } else {
+        results.set(key, image);
+      }
+      image.src = URL.createObjectURL(blob);
+    });
+  };
+
   for (const [key, canvas] of annotationCanvasMap) {
-    promises.push(
-      new Promise(resolve => {
-        canvas.toBlob(blob => {
-          const image = document.createElement("img");
-          image.classList.add("wasCanvas");
-          image.onload = function () {
-            image.style.width = Math.floor(image.width / outputScale) + "px";
-            resolve();
-          };
-          results.set(key, image);
-          image.src = URL.createObjectURL(blob);
-        });
-      })
-    );
+    if (Array.isArray(canvas)) {
+      for (const canvasItem of canvas) {
+        canvasToImage(canvasItem, key);
+      }
+    } else {
+      canvasToImage(canvas, key);
+    }
   }
   await Promise.all(promises);
   return results;
@@ -240,7 +263,8 @@ class Rasterize {
     fieldObjects,
     page,
     imageResourcesPath,
-    renderForms = false
+    renderForms = false,
+    optionalContentConfigPromise = null
   ) {
     try {
       const { svg, foreignObject, style, div } = this.createContainer(viewport);
@@ -261,6 +285,7 @@ class Rasterize {
         imageResourcesPath,
         renderForms,
         fieldObjects,
+        optionalContentConfig: await optionalContentConfigPromise,
       };
 
       // Ensure that the annotationLayer gets translated.
@@ -472,7 +497,7 @@ class Rasterize {
 }
 
 /**
- * @typedef {Object} DriverOptions
+ * @typedef {object} DriverOptions
  * @property {HTMLSpanElement} inflight - Field displaying the number of
  *   inflight requests.
  * @property {HTMLInputElement} disableScrolling - Checkbox to disable
@@ -510,6 +535,7 @@ class Driver {
   constructor(options) {
     // Configure the global worker options.
     GlobalWorkerOptions.workerSrc = WORKER_SRC;
+    GlobalWorkerOptions.rendererSrc = RENDERER_SRC;
 
     // We only need to initialize the `L10n`-instance here, since translation is
     // triggered by a `MutationObserver`; see e.g. `Rasterize.annotationLayer`.
@@ -619,7 +645,6 @@ class Driver {
    * A debugging tool to log to the terminal while tests are running.
    * XXX: This isn't currently referenced, but it's useful for debugging so
    * do not remove it.
-   *
    * @param {string} msg - The message to log, it will be prepended with the
    *    current PDF ID if there is one.
    */
@@ -719,15 +744,9 @@ class Driver {
 
       this._log(`[${++this.tasksDone}] ${task.id}:\n`);
 
-      // Support *linked* test-cases for the other suites, e.g. unit- and
-      // integration-tests, without needing to run them as reference-tests.
+      // Skip PDFs used by other test suites.
       if (task.type === "other") {
         this._log(`  Skipping file "${task.file}"\n`);
-
-        if (!task.link) {
-          this._nextPage(task, 'Expected "other" test-case to be linked.');
-          return;
-        }
         this._nextTask();
         return;
       }
@@ -864,7 +883,7 @@ class Driver {
             await loadingTask.destroy();
             delete task.annotationStorage;
 
-            return getDocument(data).promise;
+            return getDocument({ data }).promise;
           });
         }
 
@@ -930,6 +949,7 @@ class Driver {
       isOffscreenCanvasSupported:
         task.isOffscreenCanvasSupported === false ? false : undefined,
       disableFontFace: task.disableFontFace === true,
+      disableWorkerRendering: task.disableWorkerRendering === true,
       ...(this.#pdfWorker ? { worker: this.#pdfWorker } : {}),
     };
   }
@@ -944,9 +964,7 @@ class Driver {
     if (task.type === "other" || task.enableXfa) {
       return;
     }
-    if (!task._prefetchedLoadingTask) {
-      task._prefetchedLoadingTask = getDocument(this._getDocumentOptions(task));
-    }
+    task._prefetchedLoadingTask ??= getDocument(this._getDocumentOptions(task));
   }
 
   _cleanup() {
@@ -967,11 +985,21 @@ class Driver {
     // Wipe out the link to the pdfdoc so it can be GC'ed.
     for (const task of [this.currentTask, ...this.taskQueue]) {
       if (task?.pdfDoc) {
-        destroyedPromises.push(task.pdfDoc.destroy());
+        destroyedPromises.push(
+          this.#destroyLoadingTask(task.pdfDoc.loadingTask)
+        );
         delete task.pdfDoc;
       }
     }
     return Promise.all(destroyedPromises);
+  }
+
+  async #destroyLoadingTask(loadingTask) {
+    if (window.__coverage__) {
+      // Collect coverage before destroy() terminates the renderer worker.
+      await fetchAndMergeWorkerCoverage(loadingTask._rendererWorker);
+    }
+    await loadingTask.destroy();
   }
 
   _exceptionToString(e) {
@@ -985,10 +1013,9 @@ class Driver {
   }
 
   _getLastPageNumber(task) {
-    if (!task.pdfDoc) {
-      return task.firstPage || 1;
-    }
-    return task.lastPage || task.pdfDoc.numPages;
+    return !task.pdfDoc
+      ? task.firstPage || 1
+      : task.lastPage || task.pdfDoc.numPages;
   }
 
   _nextPage(task, loadError) {
@@ -1112,8 +1139,8 @@ class Driver {
                   includeMarkedContent: true,
                   disableNormalization: true,
                 })
-                .then(function (textContent) {
-                  return task.type === "text"
+                .then(textContent =>
+                  task.type === "text"
                     ? Rasterize.textLayer(
                         textLayerContext,
                         viewport,
@@ -1123,8 +1150,8 @@ class Driver {
                         textLayerContext,
                         viewport,
                         textContent
-                      );
-                });
+                      )
+                );
             } else {
               textLayerCanvas = null;
               // We fetch the `eq` specific test subtypes here, to avoid
@@ -1164,16 +1191,18 @@ class Driver {
                   initPromise = page.getAnnotations({ intent: "display" });
                   annotationCanvasMap = new Map();
                 } else {
-                  initPromise = page.getXfa().then(function (xfaHtml) {
-                    return Rasterize.xfaLayer(
-                      annotationLayerContext,
-                      viewport,
-                      xfaHtml,
-                      task.fontRules,
-                      task.pdfDoc.annotationStorage,
-                      task.renderPrint
+                  initPromise = page
+                    .getXfa()
+                    .then(xfaHtml =>
+                      Rasterize.xfaLayer(
+                        annotationLayerContext,
+                        viewport,
+                        xfaHtml,
+                        task.fontRules,
+                        task.pdfDoc.annotationStorage,
+                        task.renderPrint
+                      )
                     );
-                  });
                 }
               } else {
                 annotationLayerCanvas = null;
@@ -1296,7 +1325,7 @@ class Driver {
                   const recordedBBoxes = page.recordedBBoxes;
 
                   const partialRenderContext = {
-                    canvasContext: ctx,
+                    canvas: this.canvas,
                     viewport,
                     optionalContentConfigPromise:
                       task.optionalContentConfigPromise,
@@ -1353,7 +1382,8 @@ class Driver {
                     task.fieldObjects,
                     page,
                     IMAGE_RESOURCES_PATH,
-                    renderForms
+                    renderForms,
+                    task.optionalContentConfigPromise
                   ).then(() => {
                     completeRender(false);
                   });
@@ -1361,7 +1391,7 @@ class Driver {
                   completeRender(false);
                 }
               })
-              .catch(function (error) {
+              .catch(error => {
                 completeRender("render : " + error);
               });
           },
@@ -1531,39 +1561,7 @@ class Driver {
   }
 
   async _collectWorkerCoverage() {
-    try {
-      const workerCoverage =
-        await this.#pdfWorker.messageHandler.sendWithPromise(
-          "GetWorkerCoverage",
-          null
-        );
-      if (workerCoverage && Object.keys(workerCoverage).length > 0) {
-        window.__coverage__ ??= {};
-        for (const [key, fileCoverage] of Object.entries(workerCoverage)) {
-          if (window.__coverage__[key]) {
-            // Istanbul coverage objects use s (statements), b (branches), and
-            // f (functions) as shorthand keys for the hit-count maps.
-            for (const id of Object.keys(fileCoverage.s)) {
-              window.__coverage__[key].s[id] =
-                (window.__coverage__[key].s[id] ?? 0) + fileCoverage.s[id];
-            }
-            for (const id of Object.keys(fileCoverage.b)) {
-              window.__coverage__[key].b[id] = fileCoverage.b[id].map(
-                (c, i) => (window.__coverage__[key].b[id]?.[i] ?? 0) + c
-              );
-            }
-            for (const id of Object.keys(fileCoverage.f)) {
-              window.__coverage__[key].f[id] =
-                (window.__coverage__[key].f[id] ?? 0) + fileCoverage.f[id];
-            }
-          } else {
-            window.__coverage__[key] = fileCoverage;
-          }
-        }
-      }
-    } catch (e) {
-      console.warn(`Failed to collect worker coverage: ${e}`);
-    }
+    await fetchAndMergeWorkerCoverage(this.#pdfWorker);
     this.#pdfWorker.destroy();
     this.#pdfWorker = null;
   }

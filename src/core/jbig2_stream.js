@@ -13,11 +13,11 @@
  * limitations under the License.
  */
 
-import { shadow, unreachable } from "../shared/util.js";
 import { BaseStream } from "./base_stream.js";
 import { DecodeStream } from "./decode_stream.js";
 import { Dict } from "./primitives.js";
 import { JBig2CCITTFaxImage } from "./jbig2_ccittFax.js";
+import { shadow } from "../shared/util.js";
 
 /**
  * For JBIG2's we use a library to decode these images and
@@ -43,10 +43,6 @@ class Jbig2Stream extends DecodeStream {
     // directly insert all of its data into `this.buffer`.
   }
 
-  readBlock() {
-    unreachable("Jbig2Stream.readBlock");
-  }
-
   get isAsyncDecoder() {
     return true;
   }
@@ -55,20 +51,40 @@ class Jbig2Stream extends DecodeStream {
     return true;
   }
 
+  // The JBIG2 file header is defined in ITU-T T.88, Annex D.4:
+  // https://www.itu.int/rec/T-REC-T.88
+  static stripFileHeader(bytes) {
+    if (
+      bytes.length >= 9 &&
+      bytes[0] === 0x97 &&
+      bytes[1] === 0x4a &&
+      bytes[2] === 0x42 &&
+      bytes[3] === 0x32 &&
+      bytes[4] === 0x0d &&
+      bytes[5] === 0x0a &&
+      bytes[6] === 0x1a &&
+      bytes[7] === 0x0a
+    ) {
+      const headerLength = (bytes[8] & 2) === 0 ? 13 : 9;
+      return bytes.subarray(headerLength);
+    }
+    return bytes;
+  }
+
   async decodeImage(bytes, length, _decoderOptions) {
     if (this.eof) {
       return this.buffer;
     }
-    bytes ||= this.bytes;
+    bytes = Jbig2Stream.stripFileHeader(bytes || this.bytes);
 
     let globals = null;
     if (this.params instanceof Dict) {
       const globalsStream = this.params.get("JBIG2Globals");
       if (globalsStream instanceof BaseStream) {
-        globals = globalsStream.getBytes();
+        globals = Jbig2Stream.stripFileHeader(globalsStream.getBytes());
       }
     }
-    this.buffer = await JBig2CCITTFaxImage.decode(
+    this.buffer = await JBig2CCITTFaxImage.instance.decode(
       bytes,
       this.dict.get("Width"),
       this.dict.get("Height"),

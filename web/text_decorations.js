@@ -20,12 +20,12 @@
 /**
  * A range of a text item's string that is rendered in a span of its own, nested
  * in the item's span (as find highlights are).
- * @typedef {Object} TextDecoration
+ * @typedef {object} TextDecoration
  * @property {number} begin - The index of the range's first character.
  * @property {number} end - The index after the range's last character.
  * @property {string} [className] - Classes for the span, besides `appended`
  *   (which keeps it in the item's text flow, see text_layer_builder.css).
- * @property {Object<string, string>} [attrs] - Attributes for the span.
+ * @property {{[key: string]: string}} [attrs] - Attributes for the span.
  */
 
 /**

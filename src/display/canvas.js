@@ -18,11 +18,18 @@ import {
   Dependencies,
 } from "./canvas_dependency_tracker.js";
 import {
+  convertBlackAndWhiteToRGBA,
+  convertRGBToRGBA,
+} from "../shared/image_utils.js";
+import {
+  DEFAULT_VERTICAL_ADVANCE,
+  DEFAULT_VERTICAL_ORIGIN_Y,
   F32_BBOX_INIT,
   FeatureTest,
   FONT_IDENTITY_MATRIX,
   ImageKind,
   info,
+  makeArr,
   makeMap,
   OPS,
   shadow,
@@ -34,6 +41,7 @@ import {
 import {
   getCurrentTransform,
   getCurrentTransformInverse,
+  getRGBA,
   makePathFromDrawOPS,
   OutputScale,
   PixelsPerInch,
@@ -43,7 +51,7 @@ import {
   PathType,
   TilingPattern,
 } from "./pattern_helper.js";
-import { convertBlackAndWhiteToRGBA } from "../shared/image_utils.js";
+import { MathClamp } from "../shared/math_clamp.js";
 
 // <canvas> contexts store most of the state we need natively.
 // However, PDF needs a bit more state, which we store here.
@@ -60,10 +68,6 @@ const EXECUTION_STEPS = 10;
 
 const FULL_CHUNK_HEIGHT = 16;
 
-// Only used in rescaleAndStroke. The goal is to avoid
-// creating a new DOMMatrix object each time we need it.
-const SCALE_MATRIX = new DOMMatrix();
-
 // Used to get some coordinates.
 const XY = new Float32Array(2);
 
@@ -75,130 +79,54 @@ const XY = new Float32Array(2);
  * only state modifiers that we cannot copy over when we switch contexts.
  *
  * To remove mirroring call `ctx._removeMirroring()`.
- *
- * @param {Object} ctx - The 2d canvas context that will duplicate its calls on
+ * @param {object} ctx - The 2d canvas context that will duplicate its calls on
  *   the destCtx.
- * @param {Object} destCtx - The 2d canvas context that will receive the
+ * @param {object} destCtx - The 2d canvas context that will receive the
  *   forwarded calls.
  */
 function mirrorContextOperations(ctx, destCtx) {
   if (ctx._removeMirroring) {
     throw new Error("Context is already forwarding operations.");
   }
-  ctx.__originalSave = ctx.save;
-  ctx.__originalRestore = ctx.restore;
-  ctx.__originalRotate = ctx.rotate;
-  ctx.__originalScale = ctx.scale;
-  ctx.__originalTranslate = ctx.translate;
-  ctx.__originalTransform = ctx.transform;
-  ctx.__originalSetTransform = ctx.setTransform;
-  ctx.__originalResetTransform = ctx.resetTransform;
-  ctx.__originalClip = ctx.clip;
-  ctx.__originalMoveTo = ctx.moveTo;
-  ctx.__originalLineTo = ctx.lineTo;
-  ctx.__originalBezierCurveTo = ctx.bezierCurveTo;
-  ctx.__originalRect = ctx.rect;
-  ctx.__originalClosePath = ctx.closePath;
-  ctx.__originalBeginPath = ctx.beginPath;
+  const originalMethods = new Map();
+  for (const name of [
+    "save",
+    "restore",
+    "rotate",
+    "scale",
+    "translate",
+    "transform",
+    "setTransform",
+    "resetTransform",
+    "clip",
+    "moveTo",
+    "lineTo",
+    "bezierCurveTo",
+    "quadraticCurveTo",
+    "arc",
+    "arcTo",
+    "ellipse",
+    "rect",
+    "roundRect",
+    "closePath",
+    "beginPath",
+  ]) {
+    const original = ctx[name];
+    if (typeof original !== "function" || typeof destCtx[name] !== "function") {
+      continue;
+    }
+    originalMethods.set(name, original);
+    ctx[name] = function (...args) {
+      destCtx[name](...args);
+      return original.apply(this, args);
+    };
+  }
 
   ctx._removeMirroring = () => {
-    ctx.save = ctx.__originalSave;
-    ctx.restore = ctx.__originalRestore;
-    ctx.rotate = ctx.__originalRotate;
-    ctx.scale = ctx.__originalScale;
-    ctx.translate = ctx.__originalTranslate;
-    ctx.transform = ctx.__originalTransform;
-    ctx.setTransform = ctx.__originalSetTransform;
-    ctx.resetTransform = ctx.__originalResetTransform;
-
-    ctx.clip = ctx.__originalClip;
-    ctx.moveTo = ctx.__originalMoveTo;
-    ctx.lineTo = ctx.__originalLineTo;
-    ctx.bezierCurveTo = ctx.__originalBezierCurveTo;
-    ctx.rect = ctx.__originalRect;
-    ctx.closePath = ctx.__originalClosePath;
-    ctx.beginPath = ctx.__originalBeginPath;
-    delete ctx._removeMirroring;
-  };
-
-  ctx.save = function () {
-    destCtx.save();
-    this.__originalSave();
-  };
-
-  ctx.restore = function () {
-    destCtx.restore();
-    this.__originalRestore();
-  };
-
-  ctx.translate = function (x, y) {
-    destCtx.translate(x, y);
-    this.__originalTranslate(x, y);
-  };
-
-  ctx.scale = function (x, y) {
-    destCtx.scale(x, y);
-    this.__originalScale(x, y);
-  };
-
-  ctx.transform = function (a, b, c, d, e, f) {
-    destCtx.transform(a, b, c, d, e, f);
-    this.__originalTransform(a, b, c, d, e, f);
-  };
-
-  ctx.setTransform = function (a, b, c, d, e, f) {
-    if (b === undefined) {
-      destCtx.setTransform(a);
-      this.__originalSetTransform(a);
-    } else {
-      destCtx.setTransform(a, b, c, d, e, f);
-      this.__originalSetTransform(a, b, c, d, e, f);
+    for (const [name, original] of originalMethods) {
+      ctx[name] = original;
     }
-  };
-
-  ctx.resetTransform = function () {
-    destCtx.resetTransform();
-    this.__originalResetTransform();
-  };
-
-  ctx.rotate = function (angle) {
-    destCtx.rotate(angle);
-    this.__originalRotate(angle);
-  };
-
-  ctx.clip = function (rule) {
-    destCtx.clip(rule);
-    this.__originalClip(rule);
-  };
-
-  ctx.moveTo = function (x, y) {
-    destCtx.moveTo(x, y);
-    this.__originalMoveTo(x, y);
-  };
-
-  ctx.lineTo = function (x, y) {
-    destCtx.lineTo(x, y);
-    this.__originalLineTo(x, y);
-  };
-
-  ctx.bezierCurveTo = function (cp1x, cp1y, cp2x, cp2y, x, y) {
-    destCtx.bezierCurveTo(cp1x, cp1y, cp2x, cp2y, x, y);
-    this.__originalBezierCurveTo(cp1x, cp1y, cp2x, cp2y, x, y);
-  };
-
-  ctx.rect = function (x, y, width, height) {
-    destCtx.rect(x, y, width, height);
-    this.__originalRect(x, y, width, height);
-  };
-
-  ctx.closePath = function () {
-    destCtx.closePath();
-    this.__originalClosePath();
-  };
-
-  ctx.beginPath = function () {
-    destCtx.beginPath();
-    this.__originalBeginPath();
+    delete ctx._removeMirroring;
   };
 }
 
@@ -333,6 +261,9 @@ class CanvasExtraState {
 
   transferMaps = "none";
 
+  // Software fallback for transfer maps when canvas filters are unavailable.
+  transferMapsFallback = null;
+
   minMax = F32_BBOX_INIT.slice();
 
   constructor(width, height) {
@@ -389,11 +320,6 @@ class CanvasExtraState {
 }
 
 function putBinaryImageData(ctx, imgData) {
-  if (imgData instanceof ImageData) {
-    ctx.putImageData(imgData, 0, 0);
-    return;
-  }
-
   // Put the image data to the canvas in chunks, rather than putting the
   // whole image at once.  This saves JS memory, because the ImageData object
   // is smaller. It also possibly saves C++ memory within the implementation
@@ -405,72 +331,36 @@ function putBinaryImageData(ctx, imgData) {
   // will (conceptually) put pixels past the bounds of the canvas.  But
   // that's ok; any such pixels are ignored.
 
-  const height = imgData.height,
-    width = imgData.width;
+  const { width, height, kind } = imgData;
   const partialChunkHeight = height % FULL_CHUNK_HEIGHT;
   const fullChunks = (height - partialChunkHeight) / FULL_CHUNK_HEIGHT;
   const totalChunks = partialChunkHeight === 0 ? fullChunks : fullChunks + 1;
 
   const chunkImgData = ctx.createImageData(width, FULL_CHUNK_HEIGHT);
-  let srcPos = 0,
-    destPos;
+  let srcPos = 0;
   const src = imgData.data;
   const dest = chunkImgData.data;
-  let i, j, thisChunkHeight, elemsInThisChunk;
+  let i;
 
   // There are multiple forms in which the pixel data can be passed, and
   // imgData.kind tells us which one this is.
-  if (imgData.kind === ImageKind.GRAYSCALE_1BPP) {
+  if (kind === ImageKind.GRAYSCALE_1BPP) {
     // Grayscale, 1 bit per pixel (i.e. black-and-white).
-    const srcLength = src.byteLength;
-    const dest32 = new Uint32Array(dest.buffer, 0, dest.byteLength >> 2);
-    const dest32DataLength = dest32.length;
-    const fullSrcDiff = (width + 7) >> 3;
-    const white = 0xffffffff;
-    const black = FeatureTest.isLittleEndian ? 0xff000000 : 0x000000ff;
-
     for (i = 0; i < totalChunks; i++) {
-      thisChunkHeight = i < fullChunks ? FULL_CHUNK_HEIGHT : partialChunkHeight;
-      destPos = 0;
-      for (j = 0; j < thisChunkHeight; j++) {
-        const srcDiff = srcLength - srcPos;
-        let k = 0;
-        const kEnd = srcDiff > fullSrcDiff ? width : srcDiff * 8 - 7;
-        const kEndUnrolled = kEnd & ~7;
-        let mask = 0;
-        let srcByte = 0;
-        for (; k < kEndUnrolled; k += 8) {
-          srcByte = src[srcPos++];
-          dest32[destPos++] = srcByte & 128 ? white : black;
-          dest32[destPos++] = srcByte & 64 ? white : black;
-          dest32[destPos++] = srcByte & 32 ? white : black;
-          dest32[destPos++] = srcByte & 16 ? white : black;
-          dest32[destPos++] = srcByte & 8 ? white : black;
-          dest32[destPos++] = srcByte & 4 ? white : black;
-          dest32[destPos++] = srcByte & 2 ? white : black;
-          dest32[destPos++] = srcByte & 1 ? white : black;
-        }
-        for (; k < kEnd; k++) {
-          if (mask === 0) {
-            srcByte = src[srcPos++];
-            mask = 128;
-          }
-
-          dest32[destPos++] = srcByte & mask ? white : black;
-          mask >>= 1;
-        }
-      }
-      // We ran out of input. Make all remaining pixels transparent.
-      while (destPos < dest32DataLength) {
-        dest32[destPos++] = 0;
-      }
+      ({ srcPos } = convertBlackAndWhiteToRGBA({
+        src,
+        srcPos,
+        dest,
+        width,
+        height: i < fullChunks ? FULL_CHUNK_HEIGHT : partialChunkHeight,
+      }));
 
       ctx.putImageData(chunkImgData, 0, i * FULL_CHUNK_HEIGHT);
     }
-  } else if (imgData.kind === ImageKind.RGBA_32BPP) {
+  } else if (kind === ImageKind.RGBA_32BPP) {
     // RGBA, 32-bits per pixel.
-    j = 0;
-    elemsInThisChunk = width * FULL_CHUNK_HEIGHT * 4;
+    let j = 0;
+    let elemsInThisChunk = width * FULL_CHUNK_HEIGHT * 4;
     for (i = 0; i < fullChunks; i++) {
       dest.set(src.subarray(srcPos, srcPos + elemsInThisChunk));
       srcPos += elemsInThisChunk;
@@ -484,28 +374,21 @@ function putBinaryImageData(ctx, imgData) {
 
       ctx.putImageData(chunkImgData, 0, j);
     }
-  } else if (imgData.kind === ImageKind.RGB_24BPP) {
+  } else if (kind === ImageKind.RGB_24BPP) {
     // RGB, 24-bits per pixel.
-    thisChunkHeight = FULL_CHUNK_HEIGHT;
-    elemsInThisChunk = width * thisChunkHeight;
     for (i = 0; i < totalChunks; i++) {
-      if (i >= fullChunks) {
-        thisChunkHeight = partialChunkHeight;
-        elemsInThisChunk = width * thisChunkHeight;
-      }
-
-      destPos = 0;
-      for (j = elemsInThisChunk; j--; ) {
-        dest[destPos++] = src[srcPos++];
-        dest[destPos++] = src[srcPos++];
-        dest[destPos++] = src[srcPos++];
-        dest[destPos++] = 255;
-      }
+      ({ srcPos } = convertRGBToRGBA({
+        src,
+        srcPos,
+        dest: new Uint32Array(dest.buffer),
+        width,
+        height: i < fullChunks ? FULL_CHUNK_HEIGHT : partialChunkHeight,
+      }));
 
       ctx.putImageData(chunkImgData, 0, i * FULL_CHUNK_HEIGHT);
     }
   } else {
-    throw new Error(`bad image kind: ${imgData.kind}`);
+    throw new Error(`bad image kind: ${kind}`);
   }
 }
 
@@ -517,8 +400,7 @@ function putBinaryImageMask(ctx, imgData) {
   }
 
   // Slow path: OffscreenCanvas isn't available in the worker.
-  const height = imgData.height,
-    width = imgData.width;
+  const { width, height } = imgData;
   const partialChunkHeight = height % FULL_CHUNK_HEIGHT;
   const fullChunks = (height - partialChunkHeight) / FULL_CHUNK_HEIGHT;
   const totalChunks = partialChunkHeight === 0 ? fullChunks : fullChunks + 1;
@@ -529,18 +411,14 @@ function putBinaryImageMask(ctx, imgData) {
   const dest = chunkImgData.data;
 
   for (let i = 0; i < totalChunks; i++) {
-    const thisChunkHeight =
-      i < fullChunks ? FULL_CHUNK_HEIGHT : partialChunkHeight;
-
     // Expand the mask so it can be used by the canvas.  Any required
     // inversion has already been handled.
-
     ({ srcPos } = convertBlackAndWhiteToRGBA({
       src,
       srcPos,
       dest,
       width,
-      height: thisChunkHeight,
+      height: i < fullChunks ? FULL_CHUNK_HEIGHT : partialChunkHeight,
       nonBlackColor: 0,
     }));
 
@@ -573,6 +451,15 @@ function copyCtxState(sourceCtx, destCtx) {
   }
 }
 
+function setAnnotationCanvasName(canvas, canvasName) {
+  canvas.setAttribute?.("data-canvas-name", canvasName);
+  canvas._pdfjsCanvasName = canvasName;
+}
+
+function getAnnotationCanvasName(canvas) {
+  return canvas._pdfjsCanvasName ?? null;
+}
+
 function resetCtxToDefault(ctx) {
   ctx.strokeStyle = ctx.fillStyle = "#000000";
   ctx.fillRule = "nonzero";
@@ -593,7 +480,57 @@ function resetCtxToDefault(ctx) {
   }
 }
 
-function getImageSmoothingEnabled(transform, interpolate) {
+/**
+ * Applies transfer maps when canvas filters are unavailable.
+ * The SVG filters aren't available in all environments (especially in workers
+ * with OffscreenCanvas), so this class provides a fallback mechanism for
+ * applying transfer maps directly to canvas image data.
+ */
+class TransferMapsFallback {
+  #maps;
+
+  constructor(maps) {
+    // One map applies to R, G, and B; `null` maps are identities.
+    const [mapR, mapG = mapR, mapB = mapR] = maps;
+    const identityMap = Util.identity0to256Map.slice();
+    this.#maps = [
+      mapR || identityMap,
+      mapG || identityMap,
+      mapB || identityMap,
+    ];
+  }
+
+  /**
+   * @param {string} color
+   * @returns {string}
+   */
+  applyToColor(color) {
+    if (typeof color !== "string" || !color.startsWith("#")) {
+      return color; // E.g. "transparent".
+    }
+    const [r, g, b] = getRGBA(color);
+    const [mapR, mapG, mapB] = this.#maps;
+    return Util.makeHexColor(mapR[r], mapG[g], mapB[b]);
+  }
+
+  applyToImageData({ data }) {
+    const [mapR, mapG, mapB] = this.#maps;
+    for (let i = 0, ii = data.length; i < ii; i += 4) {
+      data[i] = mapR[data[i]];
+      data[i + 1] = mapG[data[i + 1]];
+      data[i + 2] = mapB[data[i + 2]];
+    }
+  }
+
+  applyToCanvas(ctx) {
+    const { width, height } = ctx.canvas;
+    const imgData = ctx.getImageData(0, 0, width, height);
+    this.applyToImageData(imgData);
+    ctx.putImageData(imgData, 0, 0);
+  }
+}
+
+function getImageSmoothingEnabled(transform, interpolate, pixelRatio) {
   // In section 8.9.5.3 of the PDF spec, it's mentioned that the interpolate
   // flag should be used when the image is upscaled.
   // In Firefox, smoothing is always used when downscaling images (bug 1360415).
@@ -605,9 +542,7 @@ function getImageSmoothingEnabled(transform, interpolate) {
   Util.singularValueDecompose2dScale(transform, XY);
   // Round to a 32bit float so that `<=` check below will pass for numbers that
   // are very close, but not exactly the same 64bit floats.
-  const actualScale = Math.fround(
-    OutputScale.pixelRatio * PixelsPerInch.PDF_TO_CSS_UNITS
-  );
+  const actualScale = Math.fround(pixelRatio * PixelsPerInch.PDF_TO_CSS_UNITS);
   // `XY` is a Float32Array.
   return XY[0] <= actualScale && XY[1] <= actualScale;
 }
@@ -618,13 +553,65 @@ const NORMAL_CLIP = {};
 const EO_CLIP = {};
 
 class CanvasGraphics {
+  // Only used in rescaleAndStroke. The goal is to avoid
+  // creating a new DOMMatrix object each time we need it.
+  static #SCALE_MATRIX = null;
+
+  // Keep uncloneable Path2D caches off operator lists sent to the renderer.
+  static #pathCaches = new WeakMap();
+
+  // Knockout group support fields.
+  #knockoutGroupLevel = 0;
+
+  #knockoutElementDepth = 0;
+
+  #knockoutTempCanvasEntry = null;
+
+  #knockoutSavedCtx = null;
+
+  #knockoutSavedSMaskCtx = null;
+
+  // Parent ctx globalCompositeOperation (GCO) at element start. Restored on
+  // tempCtx before the post-element copyCtxState so the saved ctx keeps its
+  // blend mode.
+  #knockoutSavedGCO = null;
+
+  #knockoutElementAlpha = 1;
+
+  /**
+   * Lazy alpha-scaling filter cache, populated on the first translucent
+   * knockout element. One of:
+   *   - `Map<alpha, url>` - when `ctx.filter` is supported; one SVG filter
+   *     per quantised alpha_s value (cache bounded by 8-bit alpha precision).
+   *   - `"none"` - no DOM available; the JS pixel-loop fallback handles
+   *     scaling instead.
+   * Stays `undefined` until the first translucent element forces a resolve.
+   * @type {Map<number, string> | "none" | undefined}
+   */
+  #knockoutFilterCache;
+
+  // Snapshot of #groupStackMeta.at(-1) at element-begin so the right backdrop
+  // is used even if nested groups push/pop during the element's lifetime.
+  #knockoutElementGroupMeta = null;
+
+  // Per-group metadata, aligned with `groupStack`. `null` for the no-canvas
+  // fast path. Otherwise: `backdropCtx` (parent ctx for non-isolated KO,
+  // read directly since it's frozen), `hasInnerBackdrop` (non-isolated
+  // non-KO subgroup inside a KO parent), `savedKnockoutLevel` (level to
+  // restore on exit), pixel offsets, and pooled scratch entries.
+  #groupStackMeta = [];
+
   constructor(
     canvasCtx,
     commonObjs,
     objs,
     canvasFactory,
     filterFactory,
-    { optionalContentConfig, markedContentStack = null },
+    {
+      optionalContentConfig,
+      markedContentStack = null,
+      pixelRatio = OutputScale.pixelRatio,
+    },
     annotationCanvasMap,
     pageColors,
     dependencyTracker,
@@ -655,10 +642,23 @@ class CanvasGraphics {
     this.smaskPreparedFor = null;
     this.smaskPreparedOffsetX = 0;
     this.smaskPreparedOffsetY = 0;
+    // For mask-size prebakes with non-zero OOB alpha, the constant
+    // alpha applied to OOB pixels (dirty box outside the mask canvas)
+    // at compose time. Null when no compose-time OOB work is needed:
+    //   - layer-size prebake bakes OOB inline; or
+    //   - OOB alpha is 0 and destination-in's transparent source
+    //     samples clear OOB layer pixels for free.
+    // Compose-time behavior splits on this:
+    //   null         -> clip = full dirty box; OOB cleared or baked.
+    //   255          -> clip excludes OOB; OOB survives unchanged.
+    //   intermediate -> clip excludes OOB, then a fade pass applies
+    //                   this constant alpha.
+    this.smaskPreparedOOBAlpha = null;
     this.suspendedCtx = null;
     this.contentVisible = true;
     this.markedContentStack = markedContentStack || [];
     this.optionalContentConfig = optionalContentConfig;
+    this.pixelRatio = pixelRatio;
     this.cachedPatterns = new Map();
     this.annotationCanvasMap = annotationCanvasMap;
     this.viewportScale = 1;
@@ -667,7 +667,6 @@ class CanvasGraphics {
     this.pageColors = pageColors;
 
     this._cachedScaleForStroking = [-1, 0];
-    this._cachedGetSinglePixelWidth = null;
     this._cachedBitmapsMap = new Map();
 
     this.dependencyTracker = dependencyTracker ?? null;
@@ -732,88 +731,98 @@ class CanvasGraphics {
     operatorList,
     executionStartIdx,
     continueCallback,
+    errorCallback,
     stepper,
     operationsFilter
   ) {
     const argsArray = operatorList.argsArray;
     const fnArray = operatorList.fnArray;
-    let i = executionStartIdx || 0;
-    const argsArrayLen = argsArray.length;
+    // Reuse the renderer worker's cache across render tasks.
+    const prevPathCache = this._pathCache;
+    this._pathCache =
+      operatorList.pathCache ??
+      CanvasGraphics.#pathCaches.getOrInsertComputed(operatorList, makeMap);
+    try {
+      let i = executionStartIdx || 0;
+      const argsArrayLen = argsArray.length;
 
-    // Sometimes the OperatorList to execute is empty.
-    if (argsArrayLen === i) {
-      return i;
-    }
-
-    const chunkOperations =
-      argsArrayLen - i > EXECUTION_STEPS &&
-      typeof continueCallback === "function";
-    const endTime = chunkOperations ? Date.now() + EXECUTION_TIME : 0;
-    let steps = 0;
-
-    const commonObjs = this.commonObjs;
-    const objs = this.objs;
-    let fnId, fnArgs;
-
-    while (true) {
-      if (stepper !== undefined) {
-        if (i === stepper.nextBreakPoint) {
-          stepper.breakIt(i, continueCallback);
-          return i;
-        }
-        if (stepper.shouldSkip(i)) {
-          if (++i === argsArrayLen) {
-            return i;
-          }
-          continue;
-        }
-      }
-
-      if (!operationsFilter || operationsFilter(i)) {
-        fnId = fnArray[i];
-        // TODO: There is a `undefined` coming from somewhere.
-        fnArgs = argsArray[i] ?? null;
-
-        if (fnId !== OPS.dependency) {
-          if (fnArgs === null) {
-            this[fnId](i);
-          } else {
-            this[fnId](i, ...fnArgs);
-          }
-        } else {
-          for (const depObjId of fnArgs) {
-            this.dependencyTracker?.recordNamedData(depObjId, i);
-            const objsPool = depObjId.startsWith("g_") ? commonObjs : objs;
-
-            // If the promise isn't resolved yet, add the continueCallback
-            // to the promise and bail out.
-            if (!objsPool.has(depObjId)) {
-              objsPool.get(depObjId, continueCallback);
-              return i;
-            }
-          }
-        }
-      }
-
-      i++;
-
-      // If the entire operatorList was executed, stop as were done.
-      if (i === argsArrayLen) {
+      // Sometimes the OperatorList to execute is empty.
+      if (argsArrayLen === i) {
         return i;
       }
 
-      // If the execution took longer then a certain amount of time and
-      // `continueCallback` is specified, interrupt the execution.
-      if (chunkOperations && ++steps > EXECUTION_STEPS) {
-        if (Date.now() > endTime) {
-          continueCallback();
+      const chunkOperations =
+        argsArrayLen - i > EXECUTION_STEPS &&
+        typeof continueCallback === "function";
+      const endTime = chunkOperations ? Date.now() + EXECUTION_TIME : 0;
+      let steps = 0;
+
+      const commonObjs = this.commonObjs;
+      const objs = this.objs;
+      let fnId, fnArgs;
+
+      while (true) {
+        if (stepper !== undefined) {
+          if (i === stepper.nextBreakPoint) {
+            stepper.breakIt(i, continueCallback);
+            return i;
+          }
+          if (stepper.shouldSkip(i)) {
+            if (++i === argsArrayLen) {
+              return i;
+            }
+            continue;
+          }
+        }
+
+        if (!operationsFilter || operationsFilter(i, operatorList)) {
+          fnId = fnArray[i];
+          // TODO: There is a `undefined` coming from somewhere.
+          fnArgs = argsArray[i] ?? null;
+
+          if (fnId !== OPS.dependency) {
+            if (fnArgs === null) {
+              this[fnId](i);
+            } else {
+              this[fnId](i, ...fnArgs);
+            }
+          } else {
+            for (const depObjId of fnArgs) {
+              this.dependencyTracker?.recordNamedData(depObjId, i);
+              const objsPool = depObjId.startsWith("g_") ? commonObjs : objs;
+
+              // If the promise isn't resolved yet, add the continueCallback
+              // to the promise and bail out.
+              if (!objsPool.has(depObjId)) {
+                objsPool.get(depObjId, continueCallback, errorCallback);
+                return i;
+              }
+            }
+          }
+        }
+
+        i++;
+
+        // If the entire operatorList was executed, stop as were done.
+        if (i === argsArrayLen) {
           return i;
         }
-        steps = 0;
-      }
 
-      // If the operatorList isn't executed completely yet OR the execution
-      // time was short enough, do another execution round.
+        // If the execution took longer then a certain amount of time and
+        // `continueCallback` is specified, interrupt the execution.
+        if (chunkOperations && ++steps > EXECUTION_STEPS) {
+          if (Date.now() > endTime) {
+            continueCallback();
+            return i;
+          }
+          steps = 0;
+        }
+
+        // If the operatorList isn't executed completely yet OR the execution
+        // time was short enough, do another execution round.
+      }
+    } finally {
+      this._pathCache = prevPathCache;
     }
   }
 
@@ -852,6 +861,22 @@ class CanvasGraphics {
     this._clearPreparedSMask();
     this.tempSMask = null;
     this.smaskStack.length = 0;
+
+    // Drop knockout state in case rendering was cancelled mid-group. Pooled
+    // temp/backdrop entries are owned by the meta and freed there; the
+    // active-element fields just alias into the meta, so only clear them.
+    for (const meta of this.#groupStackMeta) {
+      this.#destroyKnockoutPools(meta);
+    }
+    this.#groupStackMeta.length = 0;
+    this.#knockoutTempCanvasEntry = null;
+    this.#knockoutSavedCtx = null;
+    this.#knockoutSavedSMaskCtx = null;
+    this.#knockoutSavedGCO = null;
+    this.#knockoutElementAlpha = 1;
+    this.#knockoutElementGroupMeta = null;
+    this.#knockoutElementDepth = 0;
+    this.#knockoutGroupLevel = 0;
 
     this.cachedPatterns.clear();
 
@@ -978,7 +1003,7 @@ class CanvasGraphics {
       paintHeight = newHeight;
     }
 
-    // writeEntry is now the stale buffer — destroy it.
+    // writeEntry is now the stale buffer; destroy it.
     this.canvasFactory.destroy(writeEntry);
     return {
       img: readEntry.canvas,
@@ -991,8 +1016,9 @@ class CanvasGraphics {
   _createMaskCanvas(opIdx, img) {
     const ctx = this.ctx;
     const { width, height } = img;
-    const fillColor = this.current.fillColor;
     const isPatternFill = this.current.patternFill;
+    // Solid-color styles contain the transferred fallback value.
+    const fillColor = isPatternFill ? this.current.fillColor : ctx.fillStyle;
     const currentTransform = getCurrentTransform(ctx);
 
     let cache, cacheKey, scaled, maskCanvas;
@@ -1094,7 +1120,8 @@ class CanvasGraphics {
 
     fillCtx.imageSmoothingEnabled = getImageSmoothingEnabled(
       getCurrentTransform(fillCtx),
-      img.interpolate
+      img.interpolate,
+      this.pixelRatio
     );
 
     drawImageAtIntegerCoords(
@@ -1249,11 +1276,38 @@ class CanvasGraphics {
           this.tempSMask = null;
           this.checkSMaskState(opIdx);
           break;
-        case "TR":
+        case "TR": {
           this.dependencyTracker?.recordSimpleData("filter", opIdx);
-          this.ctx.filter = this.current.transferMaps =
-            this.filterFactory.addFilter(value);
+          let filter = this.filterFactory.addFilter(value);
+          this.ctx.filter = filter;
+          let fallback = null;
+          if (
+            value &&
+            // Fall back if no SVG filter was created or canvas filters are
+            // unavailable or rejected.
+            (filter === "none" ||
+              !FeatureTest.isCanvasFilterSupported ||
+              this.ctx.filter === "none" ||
+              this.ctx.filter === "")
+          ) {
+            this.ctx.filter = filter = "none";
+            fallback = new TransferMapsFallback(value);
+          }
+          this.current.transferMaps = filter;
+          if (fallback || this.current.transferMapsFallback) {
+            this.current.transferMapsFallback = fallback;
+            // Reapply the maps to the current solid colors.
+            if (!this.current.patternFill) {
+              this.ctx.fillStyle = this.#transferColor(this.current.fillColor);
+            }
+            if (!this.current.patternStroke) {
+              this.ctx.strokeStyle = this.#transferColor(
+                this.current.strokeColor
+              );
+            }
+          }
           break;
+        }
       }
     }
   }
@@ -1270,14 +1324,15 @@ class CanvasGraphics {
     this.smaskPreparedFor = null;
     this.smaskPreparedOffsetX = 0;
     this.smaskPreparedOffsetY = 0;
+    this.smaskPreparedOOBAlpha = null;
   }
 
-  _ensurePreparedSMask(smask, width, height) {
+  _ensurePreparedSMask(smask) {
     if (smask === this.smaskPreparedFor) {
       return;
     }
     this._clearPreparedSMask();
-    this._prepareSMaskCanvas(smask, width, height);
+    this._prepareSMaskCanvas(smask);
   }
 
   checkSMaskState(opIdx) {
@@ -1291,94 +1346,191 @@ class CanvasGraphics {
       // (e.g. a direct SMask A->B replacement, or a restore() that surfaces
       // a different saved mask). _ensurePreparedSMask is a no-op when the
       // same mask object is re-encountered.
-      this._ensurePreparedSMask(
-        this.current.activeSMask,
-        this.ctx.canvas.width,
-        this.ctx.canvas.height
-      );
+      this._ensurePreparedSMask(this.current.activeSMask);
     }
   }
 
-  /**
-   * Backdrop cases use a layer-sized canvas so that the backdrop color
-   * correctly extends to pixels outside the mask canvas bounds.
-   * Filter-only cases use a mask-sized canvas to avoid a large allocation when
-   * the mask is small relative to the page; `composeSMask` then uses
-   * `smaskPreparedOffsetX/Y` to translate dirty-box coordinates into the
-   * smaller canvas's coordinate space. Plain-alpha masks with no backdrop or
-   * transfer map need no canvas at all.
-   */
-  _prepareSMaskCanvas(smask, width, height) {
+  _prepareSMaskCanvas(smask) {
     const { canvas: maskCanvas, subtype, backdrop, transferMap } = smask;
     const hasFilter =
       subtype === "Luminosity" || (subtype === "Alpha" && transferMap);
-    if (!backdrop && !hasFilter) {
-      // No canvas to prepare, but record the mask so that checkSMaskState's
-      // identity check does not keep re-entering the rebuild path for the same
-      // plain-alpha mask on every restore()/setGState() call.
+
+    // Nothing to amortize unless we have a filter or a Luminosity
+    // backdrop -- Alpha SMasks ignore /BC for the alpha output, and
+    // unknown subtypes have no defined backdrop semantics. Record the
+    // mask so checkSMaskState's identity check skips the rebuild path
+    // on subsequent restore()/setGState() calls.
+    if (!hasFilter && !(subtype === "Luminosity" && backdrop)) {
       this.smaskPreparedFor = smask;
       return;
     }
 
-    let preparedEntry, offsetX, offsetY;
-
-    if (backdrop && hasFilter) {
-      // Both backdrop and filter: must apply backdrop BEFORE filter (spec
-      // order). Use a layer-sized intermediate so that pixels outside the
-      // mask canvas bounds get the backdrop color before filtering.
-      const srcEntry = this.canvasFactory.create(width, height);
-      const sCtx = srcEntry.context;
-      sCtx.drawImage(maskCanvas, smask.offsetX, smask.offsetY);
-      sCtx.globalCompositeOperation = "destination-atop";
-      sCtx.fillStyle = backdrop;
-      sCtx.fillRect(0, 0, width, height);
-      sCtx.globalCompositeOperation = "source-over";
-
-      preparedEntry = this.canvasFactory.create(width, height);
-      const pCtx = preparedEntry.context;
-      pCtx.filter =
-        subtype === "Alpha"
-          ? this.filterFactory.addAlphaFilter(transferMap)
-          : this.filterFactory.addLuminosityFilter(transferMap);
-      pCtx.drawImage(srcEntry.canvas, 0, 0);
-      pCtx.filter = "none";
-      this.canvasFactory.destroy(srcEntry);
-      offsetX = offsetY = 0;
-    } else if (hasFilter) {
-      // Filter only, no backdrop: use a mask-sized canvas to avoid allocating
-      // a full width × height page canvas for what may be a small mask. The
-      // mask is drawn at (0, 0) and composeSMask compensates via
-      // smaskPreparedOffsetX/Y.
-      preparedEntry = this.canvasFactory.create(
-        maskCanvas.width,
-        maskCanvas.height
-      );
-      const pCtx = preparedEntry.context;
-      pCtx.filter =
-        subtype === "Alpha"
-          ? this.filterFactory.addAlphaFilter(transferMap)
-          : this.filterFactory.addLuminosityFilter(transferMap);
-      pCtx.drawImage(maskCanvas, 0, 0);
-      pCtx.filter = "none";
-      ({ offsetX, offsetY } = smask);
+    // Constant alpha OOB pixels receive after the spec backdrop+filter
+    // chain (see smaskPreparedOOBAlpha field doc for the compose-time
+    // table). /BC only feeds the alpha output for Luminosity (its
+    // color enters the luminance computation). Alpha SMasks treat /BC
+    // as a pure color-space backdrop and must not bake it into the
+    // alpha output.
+    let filteredOOBAlpha;
+    if (subtype === "Luminosity" && backdrop) {
+      // backdrop is "#RRGGBB" (see Evaluator#handleSMask).
+      const [r, g, b] = getRGBA(backdrop);
+      const inputAlpha = Math.round(0.3 * r + 0.59 * g + 0.11 * b);
+      filteredOOBAlpha = transferMap?.[inputAlpha] ?? inputAlpha;
     } else {
-      // Backdrop only (no filter): layer-sized canvas. destination-atop on
-      // the full width × height fills every transparent pixel — including those
-      // outside the mask canvas bounds — with the backdrop color.
-      preparedEntry = this.canvasFactory.create(width, height);
-      const pCtx = preparedEntry.context;
-      pCtx.drawImage(maskCanvas, smask.offsetX, smask.offsetY);
-      pCtx.globalCompositeOperation = "destination-atop";
-      pCtx.fillStyle = backdrop;
-      pCtx.fillRect(0, 0, width, height);
-      pCtx.globalCompositeOperation = "source-over";
-      offsetX = offsetY = 0;
+      // Alpha, or Luminosity with no backdrop: OOB input is transparent,
+      // and both filters map alpha=0 to alpha=0; only transferMap[0] can
+      // produce a non-zero result.
+      filteredOOBAlpha = transferMap?.[0] ?? 0;
+    }
+
+    // Use a layer-size prebake when the layer is at most this many
+    // times bigger than the mask: layer-size avoids compose-time OOB
+    // work and hits the same-size drawImage GPU fast path, but the
+    // alloc cost grows with the layer. The crossover is empirical;
+    // tuned against the bug-2033095 corpus.
+    const SMASK_LAYER_TO_MASK_AREA_RATIO = 4;
+    const { width: layerW, height: layerH } = this.ctx.canvas;
+    const maskArea = maskCanvas.width * maskCanvas.height;
+    const useLayerSize =
+      layerW * layerH < SMASK_LAYER_TO_MASK_AREA_RATIO * maskArea;
+
+    // Bundle the filter URL with the spec needed for the pixel-buffer
+    // fallback (see _bakeSMaskCanvas). subtype + transferMap let the
+    // fallback reproduce the SVG filter without an extra round-trip
+    // through the filter factory.
+    const filterSpec = hasFilter
+      ? {
+          url:
+            subtype === "Alpha"
+              ? this.filterFactory.addAlphaFilter(transferMap)
+              : this.filterFactory.addLuminosityFilter(transferMap),
+          subtype,
+          transferMap,
+        }
+      : null;
+
+    // Alpha SMasks must not bake /BC into the prepared canvas (see
+    // filteredOOBAlpha comment above).
+    const bakedBackdrop = subtype === "Luminosity" ? backdrop : null;
+
+    let preparedEntry, offsetX, offsetY;
+    if (useLayerSize) {
+      preparedEntry = this._bakeSMaskCanvas(
+        maskCanvas,
+        smask.offsetX,
+        smask.offsetY,
+        layerW,
+        layerH,
+        bakedBackdrop,
+        filterSpec
+      );
+      offsetX = 0;
+      offsetY = 0;
+    } else {
+      preparedEntry = this._bakeSMaskCanvas(
+        maskCanvas,
+        0,
+        0,
+        maskCanvas.width,
+        maskCanvas.height,
+        bakedBackdrop,
+        filterSpec
+      );
+      offsetX = smask.offsetX;
+      offsetY = smask.offsetY;
     }
 
     this.smaskPreparedEntry = preparedEntry;
     this.smaskPreparedFor = smask;
     this.smaskPreparedOffsetX = offsetX;
     this.smaskPreparedOffsetY = offsetY;
+    // Only mask-size prebakes with non-zero OOB alpha need compose-time
+    // OOB work (see field doc).
+    this.smaskPreparedOOBAlpha =
+      !useLayerSize && filteredOOBAlpha !== 0 ? filteredOOBAlpha : null;
+  }
+
+  /**
+   * Bake the mask plus optional backdrop into a (w x h) canvas with the
+   * mask drawn at (drawX, drawY), then optionally pipe through the SVG
+   * filter described by `filterSpec`. Returns the prepared canvas-
+   * factory entry.
+   *
+   * The backdrop fill uses destination-atop so transparent / partial-
+   * alpha pixels inside the mask see the backdrop *before* filtering
+   * (per PDF spec). Filtering the raw mask would yield filter(0)
+   * instead of filter(backdrop) -- wrong for "keep" Luminosity and for
+   * Alpha masks whose transferMap[255] differs from transferMap[0].
+   *
+   * In the no-backdrop layer-size case the OOB region of srcEntry
+   * stays transparent and the filter outputs filter(transparent) =
+   * transferMap[0], matching the spec's transparent extension of the
+   * mask group. No-backdrop mask-size prebakes have no OOB region;
+   * destination-in handles OOB at compose time.
+   *
+   * Some browsers (e.g. older Safari) silently ignore SVG `url(#id)`
+   * filters on a 2D canvas: the assignment is accepted but
+   * `ctx.filter` reads back as "none" and `drawImage` produces an
+   * unfiltered copy. We detect that and fall back to a pixel-buffer
+   * loop that reproduces the SVG filter exactly (matrix luminance and
+   * `feFuncA` transferMap, both with sRGB color-interpolation, i.e.
+   * straight on gamma-encoded byte values).
+   */
+  _bakeSMaskCanvas(maskCanvas, drawX, drawY, w, h, backdrop, filterSpec) {
+    if (!backdrop && !filterSpec) {
+      // Caller (_prepareSMaskCanvas) gates on this; without either,
+      // the prebake would just be a wasted copy of the mask.
+      unreachable("_bakeSMaskCanvas with neither backdrop nor filter");
+    }
+    const srcEntry = this.canvasFactory.create(w, h);
+    const sCtx = srcEntry.context;
+    sCtx.drawImage(maskCanvas, drawX, drawY);
+    if (backdrop) {
+      sCtx.globalCompositeOperation = "destination-atop";
+      sCtx.fillStyle = backdrop;
+      sCtx.fillRect(0, 0, w, h);
+    }
+    if (!filterSpec) {
+      return srcEntry;
+    }
+    const preparedEntry = this.canvasFactory.create(w, h);
+    const pCtx = preparedEntry.context;
+    // Post-assign "none"/"" means the URL was rejected (Firefox
+    // normalizes accepted url(#id) to an absolute URL).
+    pCtx.filter = filterSpec.url;
+    const filterApplied =
+      FeatureTest.isCanvasFilterSupported &&
+      pCtx.filter !== "none" &&
+      pCtx.filter !== "";
+    pCtx.drawImage(srcEntry.canvas, 0, 0);
+    if (FeatureTest.isCanvasFilterSupported) {
+      pCtx.filter = "none";
+    }
+    if (!filterApplied) {
+      const img = pCtx.getImageData(0, 0, w, h);
+      const { data } = img;
+      const { transferMap } = filterSpec;
+      if (filterSpec.subtype === "Luminosity") {
+        for (let i = 0, ii = data.length; i < ii; i += 4) {
+          // Match #addLuminosityConversion: a' = 0.3*R + 0.59*G + 0.11*B,
+          // RGB -> 0; then optional transferMap on alpha.
+          const a =
+            (0.3 * data[i] + 0.59 * data[i + 1] + 0.11 * data[i + 2] + 0.5) | 0;
+          data[i] = data[i + 1] = data[i + 2] = 0;
+          data[i + 3] = transferMap?.[a] ?? a;
+        }
+      } else {
+        // Alpha: transferMap is guaranteed by _prepareSMaskCanvas's
+        // hasFilter gate.
+        for (let i = 3, ii = data.length; i < ii; i += 4) {
+          data[i] = transferMap[data[i]];
+        }
+      }
+      pCtx.putImageData(img, 0, 0);
+    }
+    this.canvasFactory.destroy(srcEntry);
+    return preparedEntry;
   }
 
   /**
@@ -1402,11 +1554,7 @@ class CanvasGraphics {
     copyCtxState(this.suspendedCtx, ctx);
     mirrorContextOperations(ctx, this.suspendedCtx);
 
-    this._ensurePreparedSMask(
-      this.current.activeSMask,
-      drawnWidth,
-      drawnHeight
-    );
+    this._ensurePreparedSMask(this.current.activeSMask);
 
     this.setGState(opIdx, [["BM", "source-over"]]);
   }
@@ -1427,34 +1575,344 @@ class CanvasGraphics {
     this._clearPreparedSMask();
   }
 
+  #createKnockoutMaskCanvas(sourceCanvas, reuseEntry = null, alpha = 1) {
+    const { width, height } = sourceCanvas;
+    // reuseEntry is assumed to match sourceCanvas in size (all current call
+    // sites guarantee this); the mask is rebuilt in-place.
+    const maskEntry = reuseEntry ?? this.canvasFactory.create(width, height);
+    const maskCtx = maskEntry.context;
+    // Snap alpha_s to 8-bit precision: the painted alpha we're scaling is
+    // already 8-bit, so any finer-grained alpha_s is indistinguishable. Caps
+    // both the local Map and the filter-factory cache at <=256 entries
+    // regardless of how many distinct gstate alpha values the PDF uses.
+    alpha = Math.round(alpha * 255) / 255;
+    const needsAlphaScaling = alpha < 1;
+    if (needsAlphaScaling && this.#knockoutFilterCache === undefined) {
+      // On Safari `ctx.filter` is settable but inert: the filter URL would
+      // be stored without being applied, leaving the mask unscaled.
+      // Force the JS fallback there.
+      this.#knockoutFilterCache = FeatureTest.isCanvasFilterSupported
+        ? new Map()
+        : "none";
+    }
+    let knockoutFilter = "none";
+    if (needsAlphaScaling && this.#knockoutFilterCache instanceof Map) {
+      knockoutFilter = this.#knockoutFilterCache.getOrInsertComputed(
+        alpha,
+        () => this.filterFactory.addKnockoutFilter(alpha)
+      );
+    }
+
+    if (!needsAlphaScaling || knockoutFilter !== "none") {
+      // Reused entries may carry stale pixels. Avoid the
+      // globalCompositeOperation = "copy" + filter combo: that pair is
+      // browser-divergent.
+      if (reuseEntry) {
+        maskCtx.save();
+        maskCtx.setTransform(1, 0, 0, 1, 0, 0);
+        maskCtx.clearRect(0, 0, width, height);
+        maskCtx.restore();
+      }
+      maskCtx.filter = knockoutFilter;
+      maskCtx.drawImage(sourceCanvas, 0, 0);
+      maskCtx.filter = "none";
+      return maskEntry;
+    }
+
+    // No-DOM fallback (Node/embedded). Scale painted alpha back to shape
+    // coverage; color channels are irrelevant for destination-out/in.
+    const sourceData = sourceCanvas
+      .getContext("2d", { willReadFrequently: true })
+      .getImageData(0, 0, width, height);
+    const maskData = maskCtx.createImageData(width, height);
+    const sourcePixels = sourceData.data,
+      maskPixels = maskData.data;
+    const alphaScale = alpha > 0 ? 1 / alpha : 1e6;
+    for (let i = 3, ii = sourcePixels.length; i < ii; i += 4) {
+      maskPixels[i] = Math.min(Math.round(sourcePixels[i] * alphaScale), 255);
+    }
+    maskCtx.putImageData(maskData, 0, 0);
+    return maskEntry;
+  }
+
+  #getOrCreatePooledEntry(meta, key, width, height) {
+    let entry = meta?.[key] ?? null;
+    if (
+      entry &&
+      (entry.canvas.width !== width || entry.canvas.height !== height)
+    ) {
+      this.canvasFactory.destroy(entry);
+      entry = null;
+    }
+    if (!entry) {
+      entry = this.canvasFactory.create(width, height);
+      if (meta) {
+        meta[key] = entry;
+      }
+      return entry;
+    }
+    // Reused entry: clear any stale pixels before the caller refills it.
+    const ctx = entry.context;
+    ctx.save();
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.clearRect(0, 0, width, height);
+    ctx.restore();
+    return entry;
+  }
+
+  #compositeKnockoutSurface(destCtx, surfaceCanvas, options = {}) {
+    const {
+      // Backdrop canvas for non-isolated groups, or null for isolated.
+      // Passed directly (no copy) since the parent canvas is frozen while
+      // the group renders.
+      backdropCanvas = null,
+      // Transform for destCtx before the final draw. Identity is correct
+      // when destCtx and surfaceCanvas share pixel coords (per-element
+      // path); pass currentMtx for the endGroup subgroup-into-parent path.
+      destTransform = [1, 0, 0, 1, 0, 0],
+      // Pixel origin within backdropCanvas of the region that maps onto
+      // surfaceCanvas. [0,0] when the backdrop is already pre-cropped;
+      // pass the (possibly compounded) group offsets in endGroup.
+      backdropOffset = [0, 0],
+      // Pool entry to refill in place for the knockout mask. Caller owns
+      // its lifetime when provided.
+      reuseMaskEntry = null,
+      // Group meta to pool the backdrop scratch on. Without it the scratch
+      // is allocated and destroyed locally.
+      poolMeta = null,
+      // Per-element surfaces already have alpha/filter baked in (defaults
+      // 1/"none"). Subgroup canvases don't, so endGroup passes the parent
+      // values to apply only at the final draw.
+      sourceAlpha = 1,
+      sourceFilter = "none",
+      knockoutAlpha = 1,
+    } = options;
+    const { width, height } = surfaceCanvas;
+    const knockoutMaskEntry = this.#createKnockoutMaskCanvas(
+      surfaceCanvas,
+      reuseMaskEntry,
+      knockoutAlpha
+    );
+    const sourceCompositeOperation = destCtx.globalCompositeOperation;
+
+    destCtx.save();
+    destCtx.setTransform(...destTransform);
+    destCtx.globalAlpha = 1;
+    if (FeatureTest.isCanvasFilterSupported) {
+      destCtx.filter = "none";
+    }
+
+    // Erase prior group content wherever the new surface has any coverage.
+    destCtx.globalCompositeOperation = "destination-out";
+    destCtx.drawImage(knockoutMaskEntry.canvas, 0, 0);
+
+    if (backdropCanvas) {
+      // Non-isolated: refill the just-erased footprint with the backdrop,
+      // pre-clipped to the same shape mask so non-element pixels stay
+      // transparent (otherwise sparse groups bleed the backdrop rect).
+      const [bx, by] = backdropOffset;
+      const backdropEntry = this.#getOrCreatePooledEntry(
+        poolMeta,
+        "knockoutBackdropEntry",
+        width,
+        height
+      );
+      const backdropCtx = backdropEntry.context;
+      backdropCtx.drawImage(
+        backdropCanvas,
+        bx,
+        by,
+        width,
+        height,
+        0,
+        0,
+        width,
+        height
+      );
+      backdropCtx.globalCompositeOperation = "destination-in";
+      backdropCtx.drawImage(knockoutMaskEntry.canvas, 0, 0);
+      // Reset the GCO so the pooled entry is in a known state for next use.
+      backdropCtx.globalCompositeOperation = "source-over";
+
+      destCtx.globalCompositeOperation = "destination-over";
+      destCtx.drawImage(backdropEntry.canvas, 0, 0);
+      if (!poolMeta) {
+        this.canvasFactory.destroy(backdropEntry);
+      }
+    }
+    destCtx.globalCompositeOperation = sourceCompositeOperation;
+    destCtx.globalAlpha = sourceAlpha;
+    if (FeatureTest.isCanvasFilterSupported) {
+      destCtx.filter = sourceFilter ?? "none";
+    }
+    destCtx.drawImage(surfaceCanvas, 0, 0);
+
+    destCtx.restore();
+    if (!reuseMaskEntry) {
+      this.canvasFactory.destroy(knockoutMaskEntry);
+    }
+  }
+
+  /**
+   * Begin a knockout element. In a KO group each element composites against
+   * the initial group backdrop (transparent if isolated, parent canvas if
+   * not) rather than against the running group result. We render onto a temp
+   * canvas; path/clip/transform ops are mirrored back to the group canvas so
+   * its state stays in sync for the next element.
+   * @returns {boolean} true if a knockout element was started.
+   */
+  #beginKnockoutElement(alpha = 1) {
+    if (
+      this.#knockoutGroupLevel === 0 ||
+      this.#knockoutElementDepth > 0 ||
+      !this.contentVisible
+    ) {
+      return false;
+    }
+    this.#knockoutElementDepth++;
+    this.#knockoutElementAlpha = alpha;
+    const groupMeta = this.#groupStackMeta.at(-1);
+    const { canvas } = this.ctx;
+    const tempEntry = this.#getOrCreatePooledEntry(
+      groupMeta,
+      "knockoutTempEntry",
+      canvas.width,
+      canvas.height
+    );
+    this.#knockoutTempCanvasEntry = tempEntry;
+    const tempCtx = tempEntry.context;
+    // Bracket-save before installing mirroring so #endKnockoutElement can
+    // restore() the pooled canvas to a clean clip+transform without
+    // propagating that save through the mirror.
+    tempCtx.save();
+    tempCtx.setTransform(this.ctx.getTransform());
+    copyCtxState(this.ctx, tempCtx);
+    // Force source-over for the element raster: the parent's blend mode is
+    // meant for the final composite back onto the group canvas (done by
+    // #compositeKnockoutSurface), not for drawing onto a transparent temp
+    // (e.g. multiply on alpha=0 zeros the element's colour). Stash the
+    // parent GCO and re-apply it on tempCtx before the post-element
+    // copyCtxState so the saved ctx keeps the parent blend mode.
+    this.#knockoutSavedGCO = tempCtx.globalCompositeOperation;
+    tempCtx.globalCompositeOperation = "source-over";
+    mirrorContextOperations(tempCtx, this.ctx);
+    this.#knockoutElementGroupMeta = groupMeta;
+    this.#knockoutSavedCtx = this.ctx;
+    this.#knockoutSavedSMaskCtx = this.suspendedCtx;
+    this.ctx = tempCtx;
+    if (this.inSMaskMode) {
+      this.suspendedCtx = tempCtx;
+    }
+    return true;
+  }
+
+  /**
+   * End a knockout element started by `#beginKnockoutElement`. Composites
+   * the rendered surface onto the group canvas with KO semantics: build a
+   * shape mask from the element (painted alpha scaled back to geometric
+   * coverage when alpha_s < 1), destination-out the group canvas over that
+   * mask, restore the initial backdrop into the cleared footprint
+   * (non-isolated only), then paint the element on top.
+   * @param {boolean} started - the value returned by `#beginKnockoutElement`.
+   */
+  #endKnockoutElement(started) {
+    if (!started) {
+      return;
+    }
+    const tempEntry = this.#knockoutTempCanvasEntry;
+    const savedCtx = this.#knockoutSavedCtx;
+    const savedSMaskCtx = this.#knockoutSavedSMaskCtx;
+    const tempCtx = tempEntry.context;
+    this.#knockoutTempCanvasEntry = null;
+    this.#knockoutSavedCtx = null;
+    this.#knockoutSavedSMaskCtx = null;
+    if (
+      this.inSMaskMode &&
+      this.suspendedCtx === tempCtx &&
+      this.ctx !== tempCtx
+    ) {
+      this.endSMaskMode();
+    }
+    if (this.inSMaskMode) {
+      this.suspendedCtx = savedSMaskCtx;
+    }
+    this.ctx._removeMirroring();
+    // Re-apply the parent GCO before copyCtxState writes it back to
+    // savedCtx so #compositeKnockoutSurface sees the original blend mode.
+    this.ctx.globalCompositeOperation = this.#knockoutSavedGCO;
+    this.#knockoutSavedGCO = null;
+    copyCtxState(this.ctx, savedCtx);
+    this.ctx = savedCtx;
+    const groupMeta = this.#knockoutElementGroupMeta;
+    this.#knockoutElementGroupMeta = null;
+    const knockoutAlpha = this.#knockoutElementAlpha;
+    this.#knockoutElementAlpha = 1;
+    try {
+      this.#compositeKnockoutSurface(
+        savedSMaskCtx ?? savedCtx,
+        tempEntry.canvas,
+        {
+          backdropCanvas: groupMeta?.backdropCtx?.canvas ?? null,
+          backdropOffset: groupMeta?.backdropCtx
+            ? [groupMeta.offsetX, groupMeta.offsetY]
+            : [0, 0],
+          reuseMaskEntry: groupMeta?.knockoutMaskEntry ?? null,
+          poolMeta: groupMeta,
+          knockoutAlpha,
+        }
+      );
+    } finally {
+      // Pop the begin-element bracket save so the pooled canvas re-enters
+      // with a clean clip+transform stack.
+      tempCtx.restore();
+      // Decrement only after the canvas is fully reset, so a re-entry from
+      // a compositing callback sees depth>0 and bails out.
+      this.#knockoutElementDepth--;
+      // Defensive: groupMeta is non-null in practice for any active KO
+      // element, but if it isn't we must release the unpooled entry.
+      if (!groupMeta) {
+        this.canvasFactory.destroy(tempEntry);
+      }
+    }
+  }
+
   compose(dirtyBox) {
     if (!this.current.activeSMask) {
       return;
     }
 
-    if (!dirtyBox) {
-      dirtyBox = [0, 0, this.ctx.canvas.width, this.ctx.canvas.height];
-    } else {
-      dirtyBox[0] = Math.floor(dirtyBox[0]);
-      dirtyBox[1] = Math.floor(dirtyBox[1]);
-      dirtyBox[2] = Math.ceil(dirtyBox[2]);
-      dirtyBox[3] = Math.ceil(dirtyBox[3]);
-    }
+    // Don't mutate the caller's box -- callers (e.g. consumePath) may
+    // hold on to it.
+    dirtyBox = dirtyBox
+      ? [
+          Math.floor(dirtyBox[0]),
+          Math.floor(dirtyBox[1]),
+          Math.ceil(dirtyBox[2]),
+          Math.ceil(dirtyBox[3]),
+        ]
+      : [0, 0, this.ctx.canvas.width, this.ctx.canvas.height];
     const smask = this.current.activeSMask;
     const suspendedCtx = this.suspendedCtx;
+    const applySMaskInPlace =
+      this.#knockoutElementDepth > 0 && suspendedCtx === this.ctx;
 
-    this.composeSMask(suspendedCtx, smask, this.ctx, dirtyBox);
-    // Whatever was drawn has been moved to the suspended canvas, now clear it
-    // out of the current canvas. Only the dirty box region needs clearing —
-    // everything outside it is already transparent.
+    this.composeSMask(
+      applySMaskInPlace ? null : suspendedCtx,
+      smask,
+      this.ctx,
+      dirtyBox
+    );
+    if (applySMaskInPlace) {
+      return;
+    }
+
+    // Clear the full scratch canvas, not just the dirty box. Pixels left
+    // outside dirtyBox can leak into a later compose() whose destination-in
+    // pass doesn't overwrite them, producing stale output -- this is what
+    // breaks `firefox-issue17779-partial` (issue #21276).
     this.ctx.save();
     this.ctx.setTransform(1, 0, 0, 1, 0, 0);
-    this.ctx.clearRect(
-      dirtyBox[0],
-      dirtyBox[1],
-      dirtyBox[2] - dirtyBox[0],
-      dirtyBox[3] - dirtyBox[1]
-    );
+    this.ctx.clearRect(0, 0, this.ctx.canvas.width, this.ctx.canvas.height);
     this.ctx.restore();
   }
 
@@ -1469,53 +1927,86 @@ class CanvasGraphics {
 
     const preparedEntry = this.smaskPreparedEntry;
     if (preparedEntry) {
-      // Fast path: backdrop and/or filter pre-applied. For layer-sized entries
-      // (backdrop cases) smaskPreparedOffsetX/Y are 0 so source and destination
-      // coordinates are identical. For mask-sized entries (filter-only) we
-      // subtract the mask's layer offset to convert the dirty-box position into
-      // the smaller canvas's coordinate space.
-      // Out-of-bounds source pixels are treated as transparent by the specs,
-      // which is correct for a no-backdrop mask.
-      const srcX = layerOffsetX - this.smaskPreparedOffsetX;
-      const srcY = layerOffsetY - this.smaskPreparedOffsetY;
-      layerCtx.save();
-      layerCtx.globalAlpha = 1;
-      layerCtx.setTransform(1, 0, 0, 1, 0, 0);
-      const clip = new Path2D();
-      clip.rect(layerOffsetX, layerOffsetY, layerWidth, layerHeight);
-      layerCtx.clip(clip);
-      layerCtx.globalCompositeOperation = "destination-in";
-      layerCtx.drawImage(
-        preparedEntry.canvas,
-        srcX,
-        srcY,
-        layerWidth,
-        layerHeight,
-        layerOffsetX,
-        layerOffsetY,
-        layerWidth,
-        layerHeight
-      );
-      layerCtx.restore();
+      // Fast path: prepared-mask destination-in drawImage. See
+      // smaskPreparedOOBAlpha field doc for the OOB handling table.
+      let clipX = layerOffsetX;
+      let clipY = layerOffsetY;
+      let clipW = layerWidth;
+      let clipH = layerHeight;
+      const oobAlpha = this.smaskPreparedOOBAlpha;
+      const hasOOBAlpha = oobAlpha !== null;
+      if (hasOOBAlpha) {
+        clipX = Math.max(layerOffsetX, smask.offsetX);
+        clipY = Math.max(layerOffsetY, smask.offsetY);
+        const x1 = Math.min(
+          layerOffsetX + layerWidth,
+          smask.offsetX + smask.canvas.width
+        );
+        const y1 = Math.min(
+          layerOffsetY + layerHeight,
+          smask.offsetY + smask.canvas.height
+        );
+        clipW = x1 - clipX;
+        clipH = y1 - clipY;
+      }
+      if (clipW > 0 && clipH > 0) {
+        const srcX = clipX - this.smaskPreparedOffsetX;
+        const srcY = clipY - this.smaskPreparedOffsetY;
+        layerCtx.save();
+        layerCtx.globalAlpha = 1;
+        layerCtx.setTransform(1, 0, 0, 1, 0, 0);
+        const clip = new Path2D();
+        clip.rect(clipX, clipY, clipW, clipH);
+        layerCtx.clip(clip);
+        layerCtx.globalCompositeOperation = "destination-in";
+        layerCtx.drawImage(
+          preparedEntry.canvas,
+          srcX,
+          srcY,
+          clipW,
+          clipH,
+          clipX,
+          clipY,
+          clipW,
+          clipH
+        );
+        layerCtx.restore();
+      }
+      if (hasOOBAlpha && oobAlpha < 255) {
+        this._applySMaskOOBAlpha(
+          layerCtx,
+          layerOffsetX,
+          layerOffsetY,
+          layerWidth,
+          layerHeight,
+          clipX,
+          clipY,
+          clipX + clipW,
+          clipY + clipH,
+          oobAlpha
+        );
+      }
     } else {
       this.genericComposeSMask(
-        smask.context,
+        smask,
         layerCtx,
         layerWidth,
         layerHeight,
         layerOffsetX,
-        layerOffsetY,
-        smask.offsetX,
-        smask.offsetY
+        layerOffsetY
       );
+    }
+
+    if (!ctx) {
+      return;
     }
 
     ctx.save();
     ctx.globalAlpha = 1;
     ctx.globalCompositeOperation = smask.blendMode || "source-over";
     ctx.setTransform(1, 0, 0, 1, 0, 0);
-    // Only blit the dirty box region — the rest of the scratch canvas is
-    // still transparent from the clearRect in compose().
+    // Blit only the dirty box -- the rest of the scratch canvas was
+    // cleared in compose().
     ctx.drawImage(
       layerCtx.canvas,
       layerOffsetX,
@@ -1530,22 +2021,75 @@ class CanvasGraphics {
     ctx.restore();
   }
 
+  /**
+   * Fade the dirty box's OOB region by a constant alpha. Called from
+   * composeSMask when smaskPreparedOOBAlpha is in (0, 255).
+   *
+   * destination-in clears every destination pixel outside the source's
+   * footprint, so four fillRects (one per strip) would each clear the
+   * others. Instead one fillRect covers the dirty box, restricted by
+   * an even-odd clip enclosing exactly (dirty_box XOR mask_region);
+   * within the clip the source covers everything so no "outside
+   * source" pixels exist.
+   */
+  _applySMaskOOBAlpha(
+    layerCtx,
+    layerOffsetX,
+    layerOffsetY,
+    layerWidth,
+    layerHeight,
+    maskX0,
+    maskY0,
+    maskX1,
+    maskY1,
+    alpha
+  ) {
+    const hasInnerCutout = maskX0 < maskX1 && maskY0 < maskY1;
+    if (
+      hasInnerCutout &&
+      maskX0 === layerOffsetX &&
+      maskY0 === layerOffsetY &&
+      maskX1 === layerOffsetX + layerWidth &&
+      maskY1 === layerOffsetY + layerHeight
+    ) {
+      // Dirty box is entirely inside the mask -- no OOB region to fade.
+      return;
+    }
+    const path = new Path2D();
+    path.rect(layerOffsetX, layerOffsetY, layerWidth, layerHeight);
+    if (hasInnerCutout) {
+      path.rect(maskX0, maskY0, maskX1 - maskX0, maskY1 - maskY0);
+    }
+
+    layerCtx.save();
+    layerCtx.globalAlpha = alpha / 255;
+    layerCtx.setTransform(1, 0, 0, 1, 0, 0);
+    layerCtx.clip(path, "evenodd");
+    layerCtx.globalCompositeOperation = "destination-in";
+    // MUST be fully opaque -- destination-in scales dst_a by src_a, and
+    // globalAlpha must be the only thing scaling source alpha.
+    layerCtx.fillStyle = "#000000";
+    layerCtx.fillRect(layerOffsetX, layerOffsetY, layerWidth, layerHeight);
+    layerCtx.restore();
+  }
+
   genericComposeSMask(
-    maskCtx,
+    smask,
     layerCtx,
     width,
     height,
     layerOffsetX,
-    layerOffsetY,
-    maskOffsetX,
-    maskOffsetY
+    layerOffsetY
   ) {
-    // This path is only reached when there is no backdrop and no filter
-    // (those cases are handled by the _prepareSMaskCanvas fast path).
-    // A simple destination-in blit of the mask onto the layer suffices.
-    const maskCanvas = maskCtx.canvas;
-    const maskX = layerOffsetX - maskOffsetX;
-    const maskY = layerOffsetY - maskOffsetY;
+    // composeSMask helper, reached only for plain-alpha masks (no
+    // filter, no backdrop); every backdrop/filter case prebakes in
+    // _prepareSMaskCanvas. A single destination-in blit suffices:
+    // transparent OOB mask samples clear OOB layer pixels.
+    const {
+      context: maskCtx,
+      offsetX: maskOffsetX,
+      offsetY: maskOffsetY,
+    } = smask;
 
     layerCtx.save();
     layerCtx.globalAlpha = 1;
@@ -1555,9 +2099,9 @@ class CanvasGraphics {
     layerCtx.clip(clip);
     layerCtx.globalCompositeOperation = "destination-in";
     layerCtx.drawImage(
-      maskCanvas,
-      maskX,
-      maskY,
+      maskCtx.canvas,
+      layerOffsetX - maskOffsetX,
+      layerOffsetY - maskOffsetY,
       width,
       height,
       layerOffsetX,
@@ -1612,7 +2156,28 @@ class CanvasGraphics {
     this.pendingClip = null;
 
     this._cachedScaleForStroking[0] = -1;
-    this._cachedGetSinglePixelWidth = null;
+  }
+
+  /**
+   * Resets the graphics state, except the clip and the transfer maps.
+   */
+  resetGraphicsState() {
+    const { clipBox, transferMaps, transferMapsFallback } = this.current;
+    const current = (this.current = new CanvasExtraState(0, 0));
+    current.clipBox = clipBox;
+    current.transferMaps = transferMaps;
+    current.transferMapsFallback = transferMapsFallback;
+
+    const ctx = this.ctx;
+    ctx.lineWidth = 1;
+    ctx.lineCap = "butt";
+    ctx.lineJoin = "miter";
+    ctx.miterLimit = 10;
+    if (ctx.setLineDash !== undefined) {
+      ctx.setLineDash([]);
+      ctx.lineDashOffset = 0;
+    }
+    this._cachedScaleForStroking[0] = -1;
   }
 
   transform(opIdx, a, b, c, d, e, f) {
@@ -1620,15 +2185,16 @@ class CanvasGraphics {
     this.ctx.transform(a, b, c, d, e, f);
 
     this._cachedScaleForStroking[0] = -1;
-    this._cachedGetSinglePixelWidth = null;
   }
 
   // Path
   constructPath(opIdx, op, data, minMax) {
-    let [path] = data;
+    let path = this._pathCache.get(opIdx);
     if (!minMax) {
-      // The path is empty, so no need to update the current minMax.
-      path ||= data[0] = new Path2D();
+      if (!path) {
+        path = new Path2D();
+        this._pathCache.set(opIdx, path);
+      }
       if (op !== OPS.stroke && op !== OPS.closeStroke) {
         this.current.tilingPatternDims = null;
       }
@@ -1651,8 +2217,9 @@ class CanvasGraphics {
         .recordDependencies(opIdx, ["transform"]);
     }
 
-    if (!(path instanceof Path2D)) {
-      path = data[0] = makePathFromDrawOPS(path);
+    if (!path) {
+      path = makePathFromDrawOPS(data[0]);
+      this._pathCache.set(opIdx, path);
     }
     Util.axialAlignedBoundingBox(
       minMax,
@@ -1690,6 +2257,8 @@ class CanvasGraphics {
   }
 
   stroke(opIdx, path, consumePath = true) {
+    const started =
+      consumePath && this.#beginKnockoutElement(this.current.strokeAlpha);
     const ctx = this.ctx;
     const strokeColor = this.current.strokeColor;
     // For stroke we want to temporarily change the global alpha to the
@@ -1738,6 +2307,7 @@ class CanvasGraphics {
 
     // Restore the global alpha to the fill alpha
     ctx.globalAlpha = this.current.fillAlpha;
+    this.#endKnockoutElement(started);
   }
 
   closeStroke(opIdx, path) {
@@ -1745,6 +2315,8 @@ class CanvasGraphics {
   }
 
   fill(opIdx, path, consumePath = true) {
+    const started =
+      consumePath && this.#beginKnockoutElement(this.current.fillAlpha);
     const ctx = this.ctx;
     const fillColor = this.current.fillColor;
     const isPatternFill = this.current.patternFill;
@@ -1757,13 +2329,17 @@ class CanvasGraphics {
       const dims = this.current.tilingPatternDims;
       const tileIdx = dims && fillColor.canSkipPatternCanvas(dims);
       if (tileIdx) {
-        // Draw the tile directly, skipping the pattern canvas.
-        fillColor.drawPattern(this, path, this.pendingEOFill, tileIdx, opIdx);
+        // Keep the fill's pending state out of the tile operators.
+        const { pendingClip, pendingEOFill } = this;
+        this.pendingClip = null;
         this.pendingEOFill = false;
+        fillColor.drawPattern(this, path, pendingEOFill, tileIdx, opIdx);
+        this.pendingClip = pendingClip;
         if (consumePath) {
           this.consumePath(opIdx, path, intersect);
         }
         this.current.tilingPatternDims = null;
+        this.#endKnockoutElement(started);
         return;
       }
       const baseTransform = fillColor.isModifyingCurrentTransform()
@@ -1805,6 +2381,7 @@ class CanvasGraphics {
     if (consumePath) {
       this.consumePath(opIdx, path, intersect);
     }
+    this.#endKnockoutElement(started);
   }
 
   eoFill(opIdx, path) {
@@ -1813,10 +2390,18 @@ class CanvasGraphics {
   }
 
   fillStroke(opIdx, path) {
+    // Fill and stroke share one KO element so they composite against the
+    // initial backdrop once, not twice. Use the smaller of the two alpha_s as
+    // the mask divisor: it's conservative (over-clamps the other pass's
+    // mask towards 1) but keeps the mask coverage at least as large as the
+    // union of fill+stroke shapes, which is what KO erasure wants.
+    const started = this.#beginKnockoutElement(
+      Math.min(this.current.fillAlpha, this.current.strokeAlpha)
+    );
     this.fill(opIdx, path, false);
     this.stroke(opIdx, path, false);
-
     this.consumePath(opIdx, path);
+    this.#endKnockoutElement(started);
   }
 
   eoFillStroke(opIdx, path) {
@@ -1838,10 +2423,12 @@ class CanvasGraphics {
   }
 
   rawFillPath(opIdx, path) {
+    const started = this.#beginKnockoutElement(this.current.fillAlpha);
     this.ctx.fill(path);
     this.dependencyTracker
       ?.recordDependencies(opIdx, Dependencies.rawFillPath)
       .recordOperation(opIdx);
+    this.#endKnockoutElement(started);
   }
 
   // Clipping
@@ -1976,12 +2563,7 @@ class CanvasGraphics {
     // Keeping the font at minimal size and using the fontSizeScale to change
     // the current transformation matrix before the fillText/strokeText.
     // See https://bugzilla.mozilla.org/show_bug.cgi?id=726227
-    let browserFontSize = size;
-    if (size < MIN_FONT_SIZE) {
-      browserFontSize = MIN_FONT_SIZE;
-    } else if (size > MAX_FONT_SIZE) {
-      browserFontSize = MAX_FONT_SIZE;
-    }
+    const browserFontSize = MathClamp(size, MIN_FONT_SIZE, MAX_FONT_SIZE);
     this.current.fontSizeScale = size / browserFontSize;
 
     this.ctx.font = `${italic} ${bold} ${browserFontSize}px ${typeface}`;
@@ -2208,6 +2790,24 @@ class CanvasGraphics {
     return shadow(this, "isFontSubpixelAAEnabled", enabled);
   }
 
+  /**
+   * Return the pattern and the transform left by getPattern.
+   */
+  #getTextPattern(color, pathType, opIdx) {
+    const ctx = this.ctx;
+    ctx.save();
+    const pattern = color.getPattern(
+      ctx,
+      this,
+      getCurrentTransformInverse(ctx),
+      pathType,
+      opIdx
+    );
+    const transform = getCurrentTransform(ctx);
+    ctx.restore();
+    return [pattern, transform];
+  }
+
   showText(opIdx, glyphs) {
     if (this.dependencyTracker) {
       this.dependencyTracker
@@ -2223,17 +2823,20 @@ class CanvasGraphics {
     const current = this.current;
     const font = current.font;
     if (font.isType3Font) {
+      const started = this.#beginKnockoutElement(current.fillAlpha);
       this.showType3Text(opIdx, glyphs);
       this.dependencyTracker?.recordShowTextOperation(opIdx);
-      return undefined;
+      this.#endKnockoutElement(started);
+      return;
     }
 
     const fontSize = current.fontSize;
     if (fontSize === 0) {
       this.dependencyTracker?.recordOperation(opIdx);
-      return undefined;
+      return;
     }
 
+    const started = this.#beginKnockoutElement(current.fillAlpha);
     const ctx = this.ctx;
     const fontSizeScale = current.fontSizeScale;
     const charSpacing = current.charSpacing;
@@ -2243,7 +2846,6 @@ class CanvasGraphics {
     const glyphsLength = glyphs.length;
     const vertical = font.vertical;
     const spacingDir = vertical ? 1 : -1;
-    const defaultVMetrics = font.defaultVMetrics;
     const widthAdvanceScale = fontSize * current.fontMatrix[0];
 
     const simpleFillText =
@@ -2295,31 +2897,19 @@ class CanvasGraphics {
     ctx.lineWidth = lineWidth;
 
     if (needsFill && current.patternFill) {
-      ctx.save();
-      const pattern = current.fillColor.getPattern(
-        ctx,
-        this,
-        getCurrentTransformInverse(ctx),
+      [ctx.fillStyle, patternFillTransform] = this.#getTextPattern(
+        current.fillColor,
         PathType.FILL,
         opIdx
       );
-      patternFillTransform = getCurrentTransform(ctx);
-      ctx.restore();
-      ctx.fillStyle = pattern;
     }
 
     if (needsStroke && current.patternStroke) {
-      ctx.save();
-      const pattern = current.strokeColor.getPattern(
-        ctx,
-        this,
-        getCurrentTransformInverse(ctx),
+      [ctx.strokeStyle, patternStrokeTransform] = this.#getTextPattern(
+        current.strokeColor,
         PathType.STROKE,
         opIdx
       );
-      patternStrokeTransform = getCurrentTransform(ctx);
-      ctx.restore();
-      ctx.strokeStyle = pattern;
     }
 
     if (font.isInvalidPDFjsFont) {
@@ -2347,11 +2937,13 @@ class CanvasGraphics {
       current.x += width * widthAdvanceScale * textHScale;
       ctx.restore();
       this.compose();
-      return undefined;
+      this.#endKnockoutElement(started);
+      return;
     }
 
     let x = 0,
-      i;
+      i,
+      glyphPatterns = null;
     for (i = 0; i < glyphsLength; ++i) {
       const glyph = glyphs[i];
       if (typeof glyph === "number") {
@@ -2363,42 +2955,93 @@ class CanvasGraphics {
       const spacing = (glyph.isSpace ? wordSpacing : 0) + charSpacing;
       const character = glyph.fontChar;
       const accent = glyph.accent;
-      let scaledX, scaledY;
+      let scaledX, scaledY, measure;
       let width = glyph.width;
       if (vertical) {
-        const vmetric = glyph.vmetric || defaultVMetrics;
-        const vx =
-          -(glyph.vmetric ? vmetric[1] : width * 0.5) * widthAdvanceScale;
+        const vmetric = glyph.vmetric;
+        const vx = -vmetric[1] * widthAdvanceScale;
         const vy = vmetric[2] * widthAdvanceScale;
 
-        width = vmetric ? -vmetric[0] : width;
+        width = -vmetric[0];
         scaledX = vx / fontSizeScale;
         scaledY = (x + vy) / fontSizeScale;
+        if (glyph.isRotated) {
+          // Anchor at 880 - 1000 / 2 = 380 glyph units above the horizontal
+          // baseline. Use ink bounds to center the glyph across the column.
+          measure = ctx.measureText(character);
+          const glyphScale = widthAdvanceScale / fontSizeScale;
+          const halfWidth = (glyph.width / 2) * glyphScale;
+          const centerX = scaledX + halfWidth;
+          // Convert to the 90-degree clockwise frame: (x, y) -> (y, -x).
+          scaledX =
+            scaledY -
+            (DEFAULT_VERTICAL_ORIGIN_Y - DEFAULT_VERTICAL_ADVANCE / 2) *
+              glyphScale -
+            halfWidth;
+          scaledY =
+            (measure.actualBoundingBoxAscent -
+              measure.actualBoundingBoxDescent) /
+              2 -
+            centerX;
+
+          restoreNeeded = true;
+          ctx.save();
+          ctx.rotate(Math.PI / 2);
+        }
       } else {
         scaledX = x / fontSizeScale;
         scaledY = 0;
       }
 
-      let measure;
-
-      if (font.remeasure && width > 0) {
-        measure = ctx.measureText(character);
+      // Fit rotated glyphs using their horizontal width; the vertical advance
+      // only controls spacing to the next glyph.
+      const glyphWidth = glyph.isRotated ? glyph.width : width;
+      let characterScaleX = 1;
+      if ((font.remeasure || glyph.isRotated) && glyphWidth > 0) {
+        measure ??= ctx.measureText(character);
 
         // Some standard fonts may not have the exact width: rescale per
         // character if measured width is greater than expected glyph width
         // and subpixel-aa is enabled, otherwise just center the glyph.
         const measuredWidth =
           ((measure.width * 1000) / fontSize) * fontSizeScale;
-        if (width < measuredWidth && this.isFontSubpixelAAEnabled) {
-          const characterScaleX = width / measuredWidth;
-          restoreNeeded = true;
-          ctx.save();
+        if (glyphWidth < measuredWidth && this.isFontSubpixelAAEnabled) {
+          characterScaleX = glyphWidth / measuredWidth;
+          if (!restoreNeeded) {
+            restoreNeeded = true;
+            ctx.save();
+          }
           ctx.scale(characterScaleX, 1);
           scaledX /= characterScaleX;
-        } else if (width !== measuredWidth) {
+        } else if (glyphWidth !== measuredWidth) {
           scaledX +=
-            (((width - measuredWidth) / 2000) * fontSize) / fontSizeScale;
+            (((glyphWidth - measuredWidth) / 2000) * fontSize) / fontSizeScale;
         }
+      }
+
+      if (
+        restoreNeeded &&
+        font.missingFile &&
+        (patternFillTransform || patternStrokeTransform)
+      ) {
+        // Compensate for glyph rotation and scaling in the pattern transform.
+        // Cache by scale; negative keys distinguish rotated glyphs.
+        glyphPatterns ||= new Map();
+        [ctx.fillStyle, ctx.strokeStyle] = glyphPatterns.getOrInsertComputed(
+          glyph.isRotated ? -characterScaleX : characterScaleX,
+          () => [
+            patternFillTransform
+              ? this.#getTextPattern(current.fillColor, PathType.FILL, opIdx)[0]
+              : ctx.fillStyle,
+            patternStrokeTransform
+              ? this.#getTextPattern(
+                  current.strokeColor,
+                  PathType.STROKE,
+                  opIdx
+                )[0]
+              : ctx.strokeStyle,
+          ]
+        );
       }
 
       // Only attempt to draw the glyph if it is actually in the embedded font
@@ -2462,7 +3105,7 @@ class CanvasGraphics {
     this.compose();
 
     this.dependencyTracker?.recordShowTextOperation(opIdx);
-    return undefined;
+    this.#endKnockoutElement(started);
   }
 
   showType3Text(opIdx, glyphs) {
@@ -2478,15 +3121,14 @@ class CanvasGraphics {
     const textHScale = current.textHScale * fontDirection;
     const fontMatrix = current.fontMatrix || FONT_IDENTITY_MATRIX;
     const glyphsLength = glyphs.length;
-    const isTextInvisible =
-      current.textRenderingMode === TextRenderingMode.INVISIBLE;
+    const isTextVisible =
+      current.textRenderingMode !== TextRenderingMode.INVISIBLE;
     let i, glyph, width, spacingLength;
 
-    if (isTextInvisible || fontSize === 0) {
+    if (fontSize === 0) {
       return;
     }
     this._cachedScaleForStroking[0] = -1;
-    this._cachedGetSinglePixelWidth = null;
 
     ctx.save();
     if (current.textMatrix) {
@@ -2503,38 +3145,42 @@ class CanvasGraphics {
       ? new CanvasNestedDependencyTracker(dependencyTracker, opIdx)
       : null;
 
-    for (i = 0; i < glyphsLength; ++i) {
-      glyph = glyphs[i];
-      if (typeof glyph === "number") {
-        spacingLength = (spacingDir * glyph * fontSize) / 1000;
-        this.ctx.translate(spacingLength, 0);
-        current.x += spacingLength * textHScale;
-        continue;
+    try {
+      for (i = 0; i < glyphsLength; ++i) {
+        glyph = glyphs[i];
+        if (typeof glyph === "number") {
+          spacingLength = (spacingDir * glyph * fontSize) / 1000;
+          this.ctx.translate(spacingLength, 0);
+          current.x += spacingLength * textHScale;
+          continue;
+        }
+
+        const spacing = (glyph.isSpace ? wordSpacing : 0) + charSpacing;
+        const operatorList = font.charProcOperatorList.get(
+          glyph.operatorListId
+        );
+        if (!operatorList) {
+          warn(`Type3 character "${glyph.operatorListId}" is not available.`);
+        } else if (this.contentVisible && isTextVisible) {
+          this.save();
+          ctx.scale(fontSize, fontSize);
+          ctx.transform(...fontMatrix);
+          this.executeOperatorList(operatorList);
+          this.restore();
+        }
+
+        width =
+          glyph.width * fontMatrix[0] * fontSize + spacing * fontDirection;
+
+        ctx.translate(width, 0);
+        current.x += width * textHScale;
       }
-
-      const spacing = (glyph.isSpace ? wordSpacing : 0) + charSpacing;
-      const operatorList = font.charProcOperatorList[glyph.operatorListId];
-      if (!operatorList) {
-        warn(`Type3 character "${glyph.operatorListId}" is not available.`);
-      } else if (this.contentVisible) {
-        this.save();
-        ctx.scale(fontSize, fontSize);
-        ctx.transform(...fontMatrix);
-        this.executeOperatorList(operatorList);
-        this.restore();
+    } finally {
+      if (dependencyTracker) {
+        this.dependencyTracker = dependencyTracker;
       }
-
-      const p = [glyph.width, 0];
-      Util.applyTransform(p, fontMatrix);
-      width = p[0] * fontSize + spacing;
-
-      ctx.translate(width, 0);
-      current.x += width * textHScale;
     }
     ctx.restore();
-    if (dependencyTracker) {
-      this.dependencyTracker = dependencyTracker;
-    }
   }
 
   // Type3 fonts
@@ -2569,6 +3215,7 @@ class CanvasGraphics {
             {
               optionalContentConfig: this.optionalContentConfig,
               markedContentStack: this.markedContentStack,
+              pixelRatio: this.pixelRatio,
             },
             undefined,
             undefined,
@@ -2610,9 +3257,14 @@ class CanvasGraphics {
       pattern instanceof TilingPattern ? [0, 0, 0, 0] : null;
   }
 
+  #transferColor(color) {
+    return this.current.transferMapsFallback?.applyToColor(color) ?? color;
+  }
+
   setStrokeRGBColor(opIdx, color) {
     this.dependencyTracker?.recordSimpleData("strokeColor", opIdx);
-    this.ctx.strokeStyle = this.current.strokeColor = color;
+    this.current.strokeColor = color;
+    this.ctx.strokeStyle = this.#transferColor(color);
     this.current.patternStroke = false;
   }
 
@@ -2624,7 +3276,8 @@ class CanvasGraphics {
 
   setFillRGBColor(opIdx, color) {
     this.dependencyTracker?.recordSimpleData("fillColor", opIdx);
-    this.ctx.fillStyle = this.current.fillColor = color;
+    this.current.fillColor = color;
+    this.ctx.fillStyle = this.#transferColor(color);
     this.current.patternFill = false;
     this.current.tilingPatternDims = null;
   }
@@ -2637,13 +3290,9 @@ class CanvasGraphics {
   }
 
   _getPattern(opIdx, objId, matrix = null) {
-    let pattern;
-    if (this.cachedPatterns.has(objId)) {
-      pattern = this.cachedPatterns.get(objId);
-    } else {
-      pattern = getShadingPattern(this.getObject(opIdx, objId));
-      this.cachedPatterns.set(objId, pattern);
-    }
+    const pattern = this.cachedPatterns.getOrInsertComputed(objId, () =>
+      getShadingPattern(this.getObject(opIdx, objId))
+    );
     if (matrix) {
       pattern.matrix = matrix;
     }
@@ -2654,6 +3303,7 @@ class CanvasGraphics {
     if (!this.contentVisible) {
       return;
     }
+    const started = this.#beginKnockoutElement(this.current.fillAlpha);
     const ctx = this.ctx;
 
     this.save(opIdx);
@@ -2694,6 +3344,7 @@ class CanvasGraphics {
 
     this.compose(this.current.getClippedPathBoundingBox());
     this.restore(opIdx);
+    this.#endKnockoutElement(started);
   }
 
   // Images
@@ -2755,31 +3406,16 @@ class CanvasGraphics {
     }
 
     const currentCtx = this.ctx;
-    // TODO non-isolated groups - according to Rik at adobe non-isolated
-    // group results aren't usually that different and they even have tools
-    // that ignore this setting. Notes from Rik on implementing:
-    // - When you encounter an transparency group, create a new canvas with
-    // the dimensions of the bbox
-    // - copy the content from the previous canvas to the new canvas
-    // - draw as usual
-    // - remove the backdrop alpha:
-    // alphaNew = 1 - (1 - alpha)/(1 - alphaBackdrop) with 'alpha' the alpha
-    // value of your transparency group and 'alphaBackdrop' the alpha of the
-    // backdrop
-    // - remove background color:
-    // colorNew = color - alphaNew *colorBackdrop /(1 - alphaNew)
-    if (!group.isolated) {
-      info("TODO: Support non-isolated groups.");
-    }
-
-    // TODO knockout - supposedly possible with the clever use of compositing
-    // modes.
-    if (group.knockout) {
-      warn("Knockout groups not supported.");
-    }
-
     if (
-      !group.needsIsolation &&
+      // A non-isolated group blends with its backdrop, so drawing it directly
+      // on the parent canvas (rather than on a transparent intermediate one)
+      // is correct even when it contains blend modes (bug 1873345). A soft
+      // mask still needs its own canvas though, and an isolated group requires
+      // a transparent backdrop, so both keep the intermediate canvas.
+      (!group.needsIsolation || (!group.isolated && !group.hasSoftMask)) &&
+      !group.knockout &&
+      !group.isGray &&
+      this.#knockoutGroupLevel === 0 &&
       currentCtx.globalAlpha === 1 &&
       currentCtx.globalCompositeOperation === "source-over" &&
       !inSMaskMode
@@ -2795,9 +3431,22 @@ class CanvasGraphics {
         }
         currentCtx.clip(clip);
       }
+      // Unlike the intermediate-canvas path below, the content is drawn
+      // straight onto the parent canvas with no later compositing step, so the
+      // inherited blend mode, alpha constants and transfer function must stay
+      // active here rather than being reset (issue 20722); the conditions
+      // above already guarantee a Normal blend and an opaque (ca === 1) state.
       this.groupStack.push(null); // null = no intermediate canvas
+      this.#groupStackMeta.push(null);
       this.groupLevel++;
       return;
+    }
+
+    // Reached only when the direct path above didn't apply, e.g. a soft mask,
+    // non-default group alpha or blend mode: we still composite on a
+    // transparent intermediate canvas rather than the real backdrop.
+    if (!group.isolated && !group.knockout && this.#knockoutGroupLevel === 0) {
+      info("TODO: Fully support non-isolated non-knockout groups.");
     }
 
     const currentTransform = getCurrentTransform(currentCtx);
@@ -2843,24 +3492,91 @@ class CanvasGraphics {
       this.smaskGroupCanvases.push(scratchCanvas);
     }
     const groupCtx = scratchCanvas.context;
+    // Non-isolated KO: keep a reference to the parent ctx (not a copy). It's
+    // frozen while the group renders, so we can read from it on demand. The
+    // backdrop is only restored under each element's footprint in
+    // #compositeKnockoutSurface so it doesn't become part of the group
+    // source itself.
+    const backdropCtx = group.knockout && !group.isolated ? currentCtx : null;
+    // Non-isolated non-KO subgroup inside a KO parent, with inner compositing
+    // of its own: at endGroup we'll blend its elements against the outer KO
+    // running canvas (also frozen), so just record the flag here and read
+    // ctx.canvas at composite time.
+    const hasInnerBackdrop =
+      !group.isolated &&
+      !group.knockout &&
+      !group.smask &&
+      group.needsIsolation &&
+      this.#knockoutGroupLevel > 0;
+
+    // Pool the per-element shape mask for the lifetime of this KO group.
+    // Non-KO groups never call #compositeKnockoutSurface for their own
+    // elements so the entry is unused there.
+    const knockoutMaskEntry = group.knockout
+      ? this.canvasFactory.create(drawnWidth, drawnHeight)
+      : null;
+
+    // For KO groups bump the level so inner elements get KO treatment; for
+    // non-KO groups reset to 0 so an ancestor KO group doesn't apply to
+    // them. Restored on endGroup.
+    const savedKnockoutLevel = this.#knockoutGroupLevel;
+    if (group.knockout) {
+      this.#knockoutGroupLevel++;
+    } else {
+      this.#knockoutGroupLevel = 0;
+    }
 
     // Since we created a new canvas that is just the size of the bounding box
     // we have to translate the group ctx.
     groupCtx.translate(-offsetX, -offsetY);
     groupCtx.transform(...currentTransform);
 
-    if (
-      !group.isolated &&
-      !group.smask &&
-      inSMaskMode &&
-      group.needsIsolation
-    ) {
-      // For non-isolated groups that need isolation and are entered from SMask
-      // mode, copy the current canvas background so that inner blend modes
-      // (e.g. "screen") interact correctly with the background rather than
-      // compositing onto a transparent canvas.
-      // Groups without needsIsolation have no inner blend modes; their content
-      // is composited correctly via the SMask in endGroup without a copy.
+    const needsBackdropCopy =
+      !group.isolated && !group.smask && group.needsIsolation;
+    const replaceBackdrop =
+      needsBackdropCopy &&
+      !inSMaskMode &&
+      savedKnockoutLevel === 0 &&
+      !group.knockout &&
+      !group.isGray &&
+      group.hasSoftMask &&
+      currentCtx.globalAlpha === 1 &&
+      currentCtx.globalCompositeOperation === "source-over" &&
+      this.current.transferMaps === "none" &&
+      !this.current.transferMapsFallback;
+    if (needsBackdropCopy && (inSMaskMode || replaceBackdrop)) {
+      // A non-isolated group that needs isolation (because of an inner blend
+      // mode and/or a soft mask) can't use the direct path above, so it
+      // renders on a transparent intermediate canvas. Copy the current
+      // backdrop into it so the inner blend modes (e.g. "multiply", "screen")
+      // interact with the real background instead of transparency; otherwise a
+      // /Multiply highlight, say, would be painted opaquely over the text
+      // behind it, hiding it (bug 1873345 -- same as the direct path, but here
+      // the soft mask forces an intermediate canvas).
+      // This is needed both when entered from SMask mode and at the top level;
+      // a non-isolated subgroup nested inside a knockout group instead gets its
+      // backdrop through the hasInnerBackdrop path in endGroup, so it's
+      // excluded here via savedKnockoutLevel.
+      //
+      // Outside SMask mode the copy is limited to a group that *would* have
+      // qualified for the direct path (source-over, group alpha 1, not
+      // knockout/gray) but was forced onto the intermediate canvas by its soft
+      // mask (`hasSoftMask`). Restricting to that domain keeps the change
+      // surgical:
+      //   - Only the soft-mask case is the bug 1873345 gap; a non-isolated
+      //     blend group pushed onto the intermediate canvas merely by a
+      //     non-default group alpha (no soft mask) is a separate pre-existing
+      //     case, left untouched to avoid changing its rendering (issue 13520).
+      //   - source-over/alpha 1 let endGroup replace the backdrop region with
+      //     the copied-and-updated result; compositing it normally would blend
+      //     partially transparent backdrop pixels twice. Under an outer blend
+      //     mode the outer blend would combine the backdrop with itself (e.g.
+      //     a /Multiply group with an inner soft mask darkens, issue 12798); a
+      //     non-1 group alpha would likewise mix the copied backdrop back in.
+      //     Those groups keep the transparent canvas and blend against the
+      //     real backdrop instead.
+      //   - isGray groups are grayscaled in endGroup, and inherited transfer
+      //     maps would also alter the copied backdrop.
       groupCtx.save();
       groupCtx.setTransform(1, 0, 0, 1, 0, 0);
       groupCtx.drawImage(currentCtx.canvas, -offsetX, -offsetY);
@@ -2923,6 +3639,18 @@ class CanvasGraphics {
       ["TR", null],
     ]);
     this.groupStack.push(currentCtx);
+    this.#groupStackMeta.push({
+      backdropCtx,
+      savedKnockoutLevel,
+      offsetX,
+      offsetY,
+      hasInnerBackdrop,
+      replaceBackdrop,
+      knockoutMaskEntry,
+      // Per-group scratch pools, lazily filled and freed in endGroup.
+      knockoutTempEntry: null,
+      knockoutBackdropEntry: null,
+    });
     this.groupLevel++;
   }
 
@@ -2933,10 +3661,23 @@ class CanvasGraphics {
     this.groupLevel--;
     const groupCtx = this.ctx;
     const ctx = this.groupStack.pop();
+    const groupMeta = this.#groupStackMeta.pop();
+    // Restore the knockout level that was in effect before this group began.
+    // Simple groups (groupMeta === null) never modify the level, so skip them.
+    if (groupMeta) {
+      this.#knockoutGroupLevel = groupMeta.savedKnockoutLevel;
+    }
     if (ctx === null) {
       // Simple group: content was drawn directly on the parent canvas.
       this.restore(opIdx);
       return;
+    }
+
+    if (group.isGray) {
+      // The group color space is gray (a single component), so its rendered
+      // content must be converted to grayscale before being composited onto
+      // the parent canvas, see issue 7998.
+      this.#convertGroupToGray(groupCtx);
     }
 
     this.ctx = ctx;
@@ -2959,10 +3700,13 @@ class CanvasGraphics {
           this.ctx.setTransform(this.suspendedCtx.getTransform());
         }
       }
+      this.#destroyKnockoutPools(groupMeta);
     } else {
       this.ctx.restore();
       const currentMtx = getCurrentTransform(this.ctx);
       this.restore(opIdx);
+      // Canvas filters run below; fallback maps must run here.
+      this.current.transferMapsFallback?.applyToCanvas(groupCtx);
       this.ctx.save();
       this.ctx.setTransform(...currentMtx);
       const dirtyBox = F32_BBOX_INIT.slice();
@@ -2971,17 +3715,171 @@ class CanvasGraphics {
         currentMtx,
         dirtyBox
       );
-      this.ctx.drawImage(groupCtx.canvas, 0, 0);
+      const parentGroupMeta = this.#groupStackMeta.at(-1);
+      if (this.#knockoutGroupLevel > 0) {
+        // The subgroup is one element of the enclosing KO group, so
+        // composite it with KO semantics. Two coord systems below:
+        //  - `currentMtx` (`destTransform`) places the subgroup canvas in
+        //    the parent on the final draw, like the non-KO `drawImage`.
+        //  - `groupMeta.offsetX/Y` are the pixel origins beginGroup stored
+        //    when sizing the scratch; we use them (not `currentMtx[4]/[5]`,
+        //    which are PDF-transform components) to crop the backdrop.
+        if (groupMeta.hasInnerBackdrop) {
+          // Non-isolated subgroup inside a KO parent: blend the elements
+          // against the subgroup's own initial backdrop for colour, but use
+          // the elements-only scratch as the alpha mask so transparent
+          // areas don't erase the parent. `ctx` is the outer KO canvas
+          // (just popped); its pixels still match the subgroup's
+          // beginGroup state since the subgroup draws to its own scratch.
+          const { width, height } = groupCtx.canvas;
+          const colorEntry = this.canvasFactory.create(width, height);
+          const colorCtx = colorEntry.context;
+          colorCtx.drawImage(
+            ctx.canvas,
+            groupMeta.offsetX,
+            groupMeta.offsetY,
+            width,
+            height,
+            0,
+            0,
+            width,
+            height
+          );
+          colorCtx.globalCompositeOperation = "source-over";
+          colorCtx.drawImage(groupCtx.canvas, 0, 0);
+          // Clip colorEntry to the subgroup's element footprint so
+          // backdrop pixels outside the elements don't bleed onto the
+          // parent. Built with alpha=1 (no scaling) so the mask uses the
+          // subgroup's composited painted alpha directly as shape - its
+          // global gstate alpha gets applied at the final draw below. The
+          // mask is sized to the subgroup canvas, so we can't reuse the
+          // parent KO group's pooled mask here; allocate a fresh entry
+          // and reuse it for both the destination-in and the
+          // destination-out below.
+          const shapeMaskEntry = this.#createKnockoutMaskCanvas(
+            groupCtx.canvas
+          );
+          colorCtx.globalCompositeOperation = "destination-in";
+          colorCtx.drawImage(shapeMaskEntry.canvas, 0, 0);
+          // Inline the isolated-path compositing here so we can share
+          // shapeMaskEntry with the destination-in above.
+          const sourceCompositeOperation = this.ctx.globalCompositeOperation;
+          const sourceAlpha = this.ctx.globalAlpha;
+          const sourceFilter = this.ctx.filter;
+          this.ctx.save();
+          this.ctx.setTransform(...currentMtx);
+          this.ctx.globalAlpha = 1;
+          if (FeatureTest.isCanvasFilterSupported) {
+            this.ctx.filter = "none";
+          }
+          this.ctx.globalCompositeOperation = "destination-out";
+          this.ctx.drawImage(shapeMaskEntry.canvas, 0, 0);
+          this.ctx.globalCompositeOperation = sourceCompositeOperation;
+          this.ctx.globalAlpha = sourceAlpha;
+          if (FeatureTest.isCanvasFilterSupported) {
+            this.ctx.filter = sourceFilter ?? "none";
+          }
+          this.ctx.drawImage(colorEntry.canvas, 0, 0);
+          this.ctx.restore();
+          this.canvasFactory.destroy(shapeMaskEntry);
+          this.canvasFactory.destroy(colorEntry);
+        } else {
+          // For a non-isolated KO parent the backdrop lives one level up.
+          // Compound the parent's and subgroup's offsets to crop it.
+          const backdropCtx = parentGroupMeta?.backdropCtx ?? null;
+          this.#compositeKnockoutSurface(this.ctx, groupCtx.canvas, {
+            backdropCanvas: backdropCtx?.canvas ?? null,
+            destTransform: currentMtx,
+            backdropOffset: backdropCtx
+              ? [
+                  parentGroupMeta.offsetX + groupMeta.offsetX,
+                  parentGroupMeta.offsetY + groupMeta.offsetY,
+                ]
+              : [0, 0],
+            sourceAlpha: this.ctx.globalAlpha,
+            sourceFilter: this.ctx.filter,
+          });
+        }
+      } else {
+        if (groupMeta.replaceBackdrop) {
+          // "copy" clears the destination outside the source within the
+          // current clip, so limit it to the intermediate canvas bounds.
+          const clip = new Path2D();
+          clip.rect(0, 0, groupCtx.canvas.width, groupCtx.canvas.height);
+          this.ctx.clip(clip);
+          this.ctx.globalCompositeOperation = "copy";
+        }
+        this.ctx.drawImage(groupCtx.canvas, 0, 0);
+      }
       this.ctx.restore();
       this.canvasFactory.destroy({
         canvas: groupCtx.canvas,
         context: groupCtx,
       });
+      this.#destroyKnockoutPools(groupMeta);
       this.compose(dirtyBox);
     }
   }
 
-  beginAnnotation(opIdx, id, rect, transform, matrix, hasOwnCanvas) {
+  #convertGroupToGray(groupCtx) {
+    const { canvas } = groupCtx;
+    const { width, height } = canvas;
+
+    if (FeatureTest.isCanvasFilterSupported) {
+      // Draw the canvas onto itself with the grayscale filter applied (which
+      // preserves the alpha channel), using the "copy" composite operation so
+      // the filtered content fully replaces the original.
+      groupCtx.save();
+      groupCtx.setTransform(1, 0, 0, 1, 0, 0);
+      groupCtx.filter = "grayscale(1)";
+      groupCtx.globalAlpha = 1;
+      groupCtx.globalCompositeOperation = "copy";
+      groupCtx.drawImage(canvas, 0, 0);
+      groupCtx.restore();
+      return;
+    }
+
+    // Fallback when canvas filters aren't supported: convert each pixel to
+    // grayscale by hand, using the same luminance coefficients as the
+    // "grayscale(1)" filter while leaving the alpha channel untouched.
+    const imageData = groupCtx.getImageData(0, 0, width, height);
+    const { data } = imageData;
+    for (let i = 0, ii = data.length; i < ii; i += 4) {
+      const gray =
+        (data[i] * 0.2126 + data[i + 1] * 0.7152 + data[i + 2] * 0.0722 + 0.5) |
+        0;
+      data[i] = data[i + 1] = data[i + 2] = gray;
+    }
+    groupCtx.putImageData(imageData, 0, 0);
+  }
+
+  #destroyKnockoutPools(groupMeta) {
+    if (!groupMeta) {
+      return;
+    }
+    if (groupMeta.knockoutMaskEntry) {
+      this.canvasFactory.destroy(groupMeta.knockoutMaskEntry);
+      groupMeta.knockoutMaskEntry = null;
+    }
+    if (groupMeta.knockoutTempEntry) {
+      this.canvasFactory.destroy(groupMeta.knockoutTempEntry);
+      groupMeta.knockoutTempEntry = null;
+    }
+    if (groupMeta.knockoutBackdropEntry) {
+      this.canvasFactory.destroy(groupMeta.knockoutBackdropEntry);
+      groupMeta.knockoutBackdropEntry = null;
+    }
+  }
+
+  beginAnnotation(
+    opIdx,
+    id,
+    rect,
+    transform,
+    matrix,
+    hasOwnCanvas,
+    canvasName
+  ) {
     // The annotations are drawn just after the page content.
     // The page content drawing can potentially have set a transform,
     // a clipping path, whatever...
@@ -3005,11 +3903,6 @@ class CanvasGraphics {
         transform[4] -= rect[0];
         transform[5] -= rect[1];
 
-        rect = rect.slice();
-        rect[0] = rect[1] = 0;
-        rect[2] = width;
-        rect[3] = height;
-
         Util.singularValueDecompose2dScale(getCurrentTransform(this.ctx), XY);
         const { viewportScale } = this;
         const canvasWidth = Math.ceil(
@@ -3024,7 +3917,25 @@ class CanvasGraphics {
           canvasHeight
         );
         const { canvas, context } = this.annotationCanvas;
-        this.annotationCanvasMap.set(id, canvas);
+        if (canvasName) {
+          const canvases = this.annotationCanvasMap.getOrInsertComputed(
+            id,
+            makeArr
+          );
+          setAnnotationCanvasName(canvas, canvasName);
+          // Replace any same-named canvas from a previous render so stale
+          // low-resolution canvases don't pile up across zooms.
+          const index = canvases.findIndex(
+            c => getAnnotationCanvasName(c) === canvasName
+          );
+          if (index === -1) {
+            canvases.push(canvas);
+          } else {
+            canvases[index] = canvas;
+          }
+        } else {
+          this.annotationCanvasMap.set(id, canvas);
+        }
         this.annotationCanvas.savedCtx = this.ctx;
         this.ctx = context;
         this.ctx.save();
@@ -3075,6 +3986,7 @@ class CanvasGraphics {
     img = this.getObject(opIdx, img.data, img);
     img.count = count;
 
+    const started = this.#beginKnockoutElement(this.current.fillAlpha);
     const ctx = this.ctx;
     const mask = this._createMaskCanvas(opIdx, img);
     const maskCanvas = mask.canvas;
@@ -3100,6 +4012,7 @@ class CanvasGraphics {
       this.canvasFactory.destroy(mask.canvasEntry);
     }
     this.compose();
+    this.#endKnockoutElement(started);
   }
 
   paintImageMaskXObjectRepeat(
@@ -3117,6 +4030,7 @@ class CanvasGraphics {
 
     img = this.getObject(opIdx, img.data, img);
 
+    const started = this.#beginKnockoutElement(this.current.fillAlpha);
     const ctx = this.ctx;
     ctx.save();
     const currentTransform = getCurrentTransform(ctx);
@@ -3161,16 +4075,19 @@ class CanvasGraphics {
     this.compose();
 
     this.dependencyTracker?.recordOperation(opIdx);
+    this.#endKnockoutElement(started);
   }
 
   paintImageMaskXObjectGroup(opIdx, images) {
     if (!this.contentVisible) {
       return;
     }
+    const started = this.#beginKnockoutElement(this.current.fillAlpha);
     const ctx = this.ctx;
 
-    const fillColor = this.current.fillColor;
     const isPatternFill = this.current.patternFill;
+    // Solid-color styles contain the transferred fallback value.
+    const fillColor = isPatternFill ? this.current.fillColor : ctx.fillStyle;
 
     this.dependencyTracker
       ?.resetBBox(opIdx)
@@ -3223,6 +4140,7 @@ class CanvasGraphics {
     }
     this.compose();
     this.dependencyTracker?.recordOperation(opIdx);
+    this.#endKnockoutElement(started);
   }
 
   paintImageXObject(opIdx, objId) {
@@ -3268,20 +4186,24 @@ class CanvasGraphics {
       ctx.filter = this.current.transferMaps;
       ctx.drawImage(ctx.canvas, 0, 0);
       ctx.filter = "none";
+    } else {
+      this.current.transferMapsFallback?.applyToCanvas(ctx);
     }
     return ctx.canvas;
   }
 
   applyTransferMapsToBitmap(imgData) {
-    if (this.current.transferMaps === "none") {
+    const { transferMaps, transferMapsFallback } = this.current;
+    if (transferMaps === "none" && !transferMapsFallback) {
       return { img: imgData.bitmap, canvasEntry: null };
     }
     const { bitmap, width, height } = imgData;
     const tmpCanvas = this.canvasFactory.create(width, height);
     const tmpCtx = tmpCanvas.context;
-    tmpCtx.filter = this.current.transferMaps;
+    tmpCtx.filter = transferMaps;
     tmpCtx.drawImage(bitmap, 0, 0);
     tmpCtx.filter = "none";
+    transferMapsFallback?.applyToCanvas(tmpCtx);
 
     return { img: tmpCanvas.canvas, canvasEntry: tmpCanvas };
   }
@@ -3292,6 +4214,7 @@ class CanvasGraphics {
     }
     const width = imgData.width;
     const height = imgData.height;
+    const started = this.#beginKnockoutElement(this.current.fillAlpha);
     const ctx = this.ctx;
 
     this.save(opIdx);
@@ -3314,12 +4237,6 @@ class CanvasGraphics {
       const result = this.applyTransferMapsToBitmap(imgData);
       imgToPaint = result.img;
       inlineImgCanvas = result.canvasEntry;
-    } else if (
-      (typeof HTMLElement === "function" && imgData instanceof HTMLElement) ||
-      !imgData.data
-    ) {
-      // typeof check is needed due to node.js support, see issue #8489
-      imgToPaint = imgData;
     } else {
       const tmpCanvas = this.canvasFactory.create(width, height);
       putBinaryImageData(tmpCanvas.context, imgData);
@@ -3333,7 +4250,8 @@ class CanvasGraphics {
     );
     ctx.imageSmoothingEnabled = getImageSmoothingEnabled(
       getCurrentTransform(ctx),
-      imgData.interpolate
+      imgData.interpolate,
+      this.pixelRatio
     );
 
     if (this.dependencyTracker) {
@@ -3370,17 +4288,23 @@ class CanvasGraphics {
     }
     this.compose();
     this.restore(opIdx);
+    this.#endKnockoutElement(started);
   }
 
   paintInlineImageXObjectGroup(opIdx, imgData, map) {
     if (!this.contentVisible) {
       return;
     }
+    const started = this.#beginKnockoutElement(this.current.fillAlpha);
     const ctx = this.ctx;
     let imgToPaint;
     let inlineImgCanvas = null;
-    if (imgData.bitmap) {
+    if (imgData.bitmap && !this.current.transferMapsFallback) {
       imgToPaint = imgData.bitmap;
+    } else if (imgData.bitmap) {
+      // Apply the fallback once before drawing the repeated copies.
+      ({ img: imgToPaint, canvasEntry: inlineImgCanvas } =
+        this.applyTransferMapsToBitmap(imgData));
     } else {
       const w = imgData.width;
       const h = imgData.height;
@@ -3417,12 +4341,14 @@ class CanvasGraphics {
     }
     this.dependencyTracker?.recordOperation(opIdx);
     this.compose();
+    this.#endKnockoutElement(started);
   }
 
   paintSolidColorImageMask(opIdx) {
     if (!this.contentVisible) {
       return;
     }
+    const started = this.#beginKnockoutElement(this.current.fillAlpha);
     this.dependencyTracker
       ?.resetBBox(opIdx)
       .recordBBox(opIdx, this.ctx, 0, 1, 0, 1)
@@ -3430,6 +4356,7 @@ class CanvasGraphics {
       .recordOperation(opIdx);
     this.ctx.fillRect(0, 0, 1, 1);
     this.compose();
+    this.#endKnockoutElement(started);
   }
 
   // Marked content
@@ -3510,20 +4437,15 @@ class CanvasGraphics {
   }
 
   getSinglePixelWidth() {
-    if (!this._cachedGetSinglePixelWidth) {
-      const m = getCurrentTransform(this.ctx);
-      if (m[1] === 0 && m[2] === 0) {
-        // Fast path
-        this._cachedGetSinglePixelWidth =
-          1 / Math.min(Math.abs(m[0]), Math.abs(m[3]));
-      } else {
-        const absDet = Math.abs(m[0] * m[3] - m[2] * m[1]);
-        const normX = Math.hypot(m[0], m[2]);
-        const normY = Math.hypot(m[1], m[3]);
-        this._cachedGetSinglePixelWidth = Math.max(normX, normY) / absDet;
-      }
+    const m = getCurrentTransform(this.ctx);
+    if (m[1] === 0 && m[2] === 0) {
+      // Fast path
+      return 1 / Math.min(Math.abs(m[0]), Math.abs(m[3]));
     }
-    return this._cachedGetSinglePixelWidth;
+    const absDet = Math.abs(m[0] * m[3] - m[2] * m[1]);
+    const normX = Math.hypot(m[0], m[2]);
+    const normY = Math.hypot(m[1], m[3]);
+    return Math.max(normX, normY) / absDet;
   }
 
   getScaleForStroking() {
@@ -3597,6 +4519,7 @@ class CanvasGraphics {
       ctx.stroke(path);
       return;
     }
+    const SCALE_MATRIX = (CanvasGraphics.#SCALE_MATRIX ??= new DOMMatrix());
 
     const dashes = ctx.getLineDash();
     if (saveRestore) {
@@ -3646,4 +4569,4 @@ for (const op in OPS) {
   }
 }
 
-export { CanvasGraphics };
+export { CanvasGraphics, getAnnotationCanvasName, setAnnotationCanvasName };

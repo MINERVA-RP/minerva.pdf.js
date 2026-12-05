@@ -28,6 +28,7 @@ import {
   SystemFontInfo,
 } from "../../src/display/obj_bin_transform_display.js";
 import { FeatureTest } from "../../src/shared/util.js";
+import { InfoUtils } from "../../src/shared/obj_bin_transform_utils.js";
 
 describe("obj_bin_transform", function () {
   describe("Font data", function () {
@@ -63,16 +64,10 @@ describe("obj_bin_transform", function () {
       missingFile: true,
       remeasure: true,
       vertical: true,
-      ascent: 1,
-      defaultWidth: 1,
-      descent: 1,
       bbox: [1, 1, 1, 1],
       fontMatrix: [1, 1, 1, 1, 1, 1],
-      defaultVMetrics: [1, 1, 1],
       fallbackName: "string",
       loadedName: "string",
-      mimetype: "string",
-      name: "string",
       data: new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8, 9, 10]),
       uselessProp: "something",
     };
@@ -80,7 +75,7 @@ describe("obj_bin_transform", function () {
     describe("font data serialization and deserialization", function () {
       describe("CssFontInfo", function () {
         it("must roundtrip correctly for CssFontInfo", function () {
-          const encoder = new TextEncoder();
+          const { encoder } = InfoUtils;
           let sizeEstimate = 0;
           for (const string of ["Sample Family", "not a number", "angle"]) {
             sizeEstimate += 4 + encoder.encode(string).length;
@@ -97,8 +92,8 @@ describe("obj_bin_transform", function () {
 
       describe("SystemFontInfo", function () {
         it("must roundtrip correctly for SystemFontInfo", function () {
-          const encoder = new TextEncoder();
-          let sizeEstimate = 1 + 4;
+          const { encoder } = InfoUtils;
+          let sizeEstimate = 4;
           for (const string of [
             "some string",
             "another string",
@@ -112,7 +107,6 @@ describe("obj_bin_transform", function () {
           const buffer = compileSystemFontInfo(systemFontInfo);
           expect(buffer.byteLength).toEqual(sizeEstimate);
           const deserialized = new SystemFontInfo(buffer);
-          expect(deserialized.guessFallback).toEqual(false);
           expect(deserialized.css).toEqual("some string");
           expect(deserialized.loadedName).toEqual("another string");
           expect(deserialized.baseFontName).toEqual("base name");
@@ -126,34 +120,28 @@ describe("obj_bin_transform", function () {
 
       describe("FontInfo", function () {
         it("must roundtrip correctly for FontInfo", function () {
-          let sizeEstimate = 92; // fixed offset until the strings
-          const encoder = new TextEncoder();
+          let sizeEstimate = 41; // fixed offset until the strings
+          const { encoder } = InfoUtils;
           sizeEstimate += 4 + 4 * (4 + encoder.encode("string").length);
           sizeEstimate += 4 + 4; // cssFontInfo and systemFontInfo
           sizeEstimate += 4 + fontInfo.data.length;
           const buffer = compileFontInfo(fontInfo);
           expect(buffer.byteLength).toEqual(sizeEstimate);
-          const deserialized = new FontInfo({ buffer });
-          expect(deserialized.black).toEqual(true);
-          expect(deserialized.bold).toEqual(true);
-          expect(deserialized.disableFontFace).toEqual(true);
-          expect(deserialized.fontExtraProperties).toEqual(true);
-          expect(deserialized.isInvalidPDFjsFont).toEqual(true);
-          expect(deserialized.isType3Font).toEqual(true);
-          expect(deserialized.italic).toEqual(true);
-          expect(deserialized.missingFile).toEqual(true);
-          expect(deserialized.remeasure).toEqual(true);
-          expect(deserialized.vertical).toEqual(true);
-          expect(deserialized.ascent).toEqual(1);
-          expect(deserialized.defaultWidth).toEqual(1);
-          expect(deserialized.descent).toEqual(1);
+          const deserialized = new FontInfo(buffer);
+          expect(deserialized.black).toBeTrue();
+          expect(deserialized.bold).toBeTrue();
+          expect(deserialized.disableFontFace).toBeTrue();
+          expect(deserialized.fontExtraProperties).toBeTrue();
+          expect(deserialized.isInvalidPDFjsFont).toBeTrue();
+          expect(deserialized.isType3Font).toBeTrue();
+          expect(deserialized.italic).toBeTrue();
+          expect(deserialized.missingFile).toBeTrue();
+          expect(deserialized.remeasure).toBeTrue();
+          expect(deserialized.vertical).toBeTrue();
           expect(deserialized.bbox).toEqual([1, 1, 1, 1]);
           expect(deserialized.fontMatrix).toEqual([1, 1, 1, 1, 1, 1]);
-          expect(deserialized.defaultVMetrics).toEqual([1, 1, 1]);
           expect(deserialized.fallbackName).toEqual("string");
           expect(deserialized.loadedName).toEqual("string");
-          expect(deserialized.mimetype).toEqual("string");
-          expect(deserialized.name).toEqual("string");
           expect(Array.from(deserialized.data)).toEqual([
             1, 2, 3, 4, 5, 6, 7, 8, 9, 10,
           ]);
@@ -168,7 +156,7 @@ describe("obj_bin_transform", function () {
             cssFontInfo,
             systemFontInfo,
           });
-          const deserialized = new FontInfo({ buffer });
+          const deserialized = new FontInfo(buffer);
           expect(deserialized.cssFontInfo.fontWeight).toEqual("not a number");
           expect(deserialized.systemFontInfo.src).toEqual("source");
         });

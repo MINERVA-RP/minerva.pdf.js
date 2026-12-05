@@ -34,28 +34,31 @@ describe("pattern", function () {
         dest[destOffset + 1] = src[srcOffset + 1];
         dest[destOffset + 2] = 0;
       },
+      numInputs = 2,
+      numOutputs = 3,
     } = {}) {
       const dict = new Dict();
       dict.set("ShadingType", 1);
-      dict.set("ColorSpace", Name.get(colorSpace));
+      if (Array.isArray(colorSpace)) {
+        // `setIfName` only accepts a name, and would silently drop an Array.
+        dict.set("ColorSpace", colorSpace);
+      } else {
+        dict.setIfName("ColorSpace", colorSpace);
+      }
       dict.set("Domain", domain);
       dict.set("Matrix", matrix);
       if (background) {
         dict.set("Background", background);
       }
       dict.set("Function", {
-        fn,
+        fn: Object.assign(fn, { numInputs, numOutputs }),
       });
 
       const pdfFunctionFactory = {
-        create(fnObj) {
-          return fnObj.fn;
-        },
+        create: fnObj => fnObj.fn,
       };
       const xref = {
-        fetchIfRef(obj) {
-          return obj;
-        },
+        fetchIfRef: obj => obj,
       };
 
       return Pattern.parseShading(
@@ -86,6 +89,45 @@ describe("pattern", function () {
       expect(ir[7]).toBeNull();
     });
 
+    it("must bound the color component buffer while batching", function () {
+      const numComps = 32;
+      let batchStarts = 0;
+      let componentBufferLength = 0;
+      const colorSpace = [
+        Name.get("DeviceN"),
+        Array.from({ length: numComps }, (_, i) => Name.get(`Colorant${i}`)),
+        Name.get("DeviceRGB"),
+        {
+          fn(src, srcOffset, dest, destOffset) {
+            dest[destOffset] = src[srcOffset];
+            dest[destOffset + 1] = src[srcOffset + 1];
+            dest[destOffset + 2] = src[srcOffset + 2];
+          },
+        },
+      ];
+      const shading = createFunctionBasedShading({
+        colorSpace,
+        matrix: [64, 0, 0, 64, 0, 0],
+        fn(src, srcOffset, dest, destOffset) {
+          if (destOffset === 0) {
+            batchStarts++;
+            componentBufferLength = dest.length;
+          }
+          dest[destOffset] = src[srcOffset];
+          dest[destOffset + 1] = src[srcOffset + 1];
+          dest[destOffset + 2] = 0.5;
+          dest.fill(0, destOffset + 3, destOffset + numComps);
+        },
+        numOutputs: numComps,
+      });
+      const [, , , colors] = shading.getIR();
+
+      const totalVertices = (64 + 1) ** 2;
+      expect(batchStarts).toBeGreaterThan(1);
+      expect(componentBufferLength).toBeLessThan(totalVertices * numComps);
+      expect(Array.from(colors.subarray(0, 4))).toEqual([0, 0, 128, 0]);
+    });
+
     it("must keep mesh colors intact through binary serialization", function () {
       const shading = createFunctionBasedShading({
         background: [0.25, 0.5, 0.75],
@@ -108,11 +150,67 @@ describe("pattern", function () {
           dest[destOffset] =
             src[srcOffset] === 1 || src[srcOffset + 1] === 1 ? 1 : 0;
         },
+        numOutputs: 1,
       });
       const [, , , colors] = shading.getIR();
 
       expect(colors.length).toEqual(144);
       expect(Array.from(colors)).toEqual(new Array(144).fill(0));
+    });
+
+    it("must ignore a function with the wrong dimensions", function () {
+      expect(createFunctionBasedShading({ numInputs: 1 }).getIR()).toEqual([
+        "Dummy",
+      ]);
+      expect(createFunctionBasedShading({ numOutputs: 1 }).getIR()).toEqual([
+        "Dummy",
+      ]);
+    });
+  });
+
+  describe("RadialAxialShading", function () {
+    function createAxialShading({ numInputs, numOutputs }) {
+      const dict = new Dict();
+      dict.set("ShadingType", 2);
+      dict.setIfName("ColorSpace", "DeviceRGB");
+      dict.set("Coords", [0, 0, 100, 0]);
+      dict.set("Extend", [true, true]);
+      dict.set("Function", {
+        fn: Object.assign(
+          (src, srcOffset, dest, destOffset) => {
+            dest.fill(src[srcOffset], destOffset, destOffset + numOutputs);
+          },
+          { numInputs, numOutputs }
+        ),
+      });
+
+      return Pattern.parseShading(
+        dict,
+        /* xref = */ { fetchIfRef: obj => obj },
+        /* res = */ null,
+        /* pdfFunctionFactory = */ { create: fnObj => fnObj.fn },
+        new GlobalColorSpaceCache(),
+        new LocalColorSpaceCache()
+      );
+    }
+
+    it("must accept a 1-in, n-out function", function () {
+      const ir = createAxialShading({ numInputs: 1, numOutputs: 3 }).getIR();
+
+      expect(ir[0]).toEqual("RadialAxial");
+      expect(ir[3]).toEqual([
+        [0, "#000000"],
+        [1, "#ffffff"],
+      ]);
+    });
+
+    it("must ignore a function with the wrong dimensions", function () {
+      expect(
+        createAxialShading({ numInputs: 18, numOutputs: 3 }).getIR()
+      ).toEqual(["Dummy"]);
+      expect(
+        createAxialShading({ numInputs: 1, numOutputs: 1 }).getIR()
+      ).toEqual(["Dummy"]);
     });
   });
 });

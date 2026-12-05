@@ -15,7 +15,7 @@
 
 /** @typedef {import("../src/display/api").PDFPageProxy} PDFPageProxy */
 // eslint-disable-next-line max-len
-/** @typedef {import("../src/display/display_utils").PageViewport} PageViewport */
+/** @typedef {import("../src/display/page_viewport").PageViewport} PageViewport */
 // eslint-disable-next-line max-len
 /** @typedef {import("../src/display/text_layer_images.js").TextLayerImages} TextLayerImages */
 /** @typedef {import("./text_highlighter").TextHighlighter} TextHighlighter */
@@ -39,13 +39,13 @@ import {
 import { removeNullCharacters } from "./ui_utils.js";
 
 /**
- * @typedef {Object} TextLayerBuilderOptions
+ * @typedef {object} TextLayerBuilderOptions
  * @property {PDFPageProxy} pdfPage
  * @property {TextHighlighter} [highlighter] - Optional object that will handle
  *   highlighting text from the find controller.
  * @property {TextAccessibilityManager} [accessibilityManager]
  * @property {boolean} [enablePermissions]
- * @property {function} [onAppend]
+ * @property {Function} [onAppend]
  * @property {AbortSignal} [abortSignal]
  * @property {TextDecorator} [textDecorator] - ([minerva] local option.) See
  *   `TextDecorator`.
@@ -80,15 +80,15 @@ import { removeNullCharacters } from "./ui_utils.js";
  * text without the worker extracting it a second time. Not called again when
  * the layer is only updated (zoom, rotation).
  * @callback TextContentHandler
- * @param {{items: Array<Object>, styles: Object<string, Object>}} textContent
+ * @param {{items: Array<object>, styles: {[key: string]: object}}} textContent
  * @param {PDFPageProxy} pdfPage
  */
 
 /**
- * @typedef {Object} TextLayerBuilderRenderOptions
+ * @typedef {object} TextLayerBuilderRenderOptions
  * @property {PageViewport} viewport
  * @property {TextLayerImages} images
- * @property {Object} [textContentParams]
+ * @property {object} [textContentParams]
  */
 
 /**
@@ -97,7 +97,7 @@ import { removeNullCharacters } from "./ui_utils.js";
  * they're read. A plain pull source rather than `pipeThrough()`, which older
  * WebKit builds lack.
  * @param {ReadableStream} source
- * @param {{items: Array<Object>, styles: Object}} textContent
+ * @param {{items: Array<object>, styles: object}} textContent
  * @returns {ReadableStream}
  */
 function collectTextContent(source, textContent) {
@@ -117,9 +117,7 @@ function collectTextContent(source, textContent) {
       Object.assign(textContent.styles, value.styles);
       controller.enqueue(value);
     },
-    cancel(reason) {
-      return reader.cancel(reason);
-    },
+    cancel: reason => reader.cancel(reason),
   });
 }
 
@@ -137,8 +135,6 @@ class TextLayerBuilder {
 
   #renderingDone = false;
 
-  #rotation = 0; // [minerva] The rotation of the last rendered `viewport`.
-
   #textLayer = null;
 
   #textDecorator = null; // [minerva] See the `textDecorator` option.
@@ -155,7 +151,7 @@ class TextLayerBuilder {
   // of the last "selectionchange"; see `isInUse()`.
   static #selectedTextLayers = null;
 
-  static #selectionChangeAbortController = null;
+  static #selectionChangeAC = null;
 
   static #selectionCatcher = null; // [minerva] See `#showSelectionCatcher()`.
 
@@ -202,20 +198,8 @@ class TextLayerBuilder {
    */
   async render({ viewport, images, textContentParams = null }) {
     if (this.#renderingDone && this.#textLayer) {
-      // [minerva] The layer is hidden while `TextLayer.update()` lays it out
-      // again, so that the browser skips its spans when their `--scale-x`
-      // changes: the font it sets on its (attached) measuring canvas for each
-      // font change forces a style recalculation, which otherwise covers every
-      // span updated so far. But hiding it disables the highlighter, i.e.
-      // rewrites every find-highlighted span (and again in `show()`), and can
-      // collapse a text selection in it, so a layer that's in use stays
-      // visible, unless the rotation changes.
-      const rotationChanged = viewport.rotation !== this.#rotation;
-      this.#rotation = viewport.rotation;
       this.#textLayer.update({
         viewport,
-        onBefore:
-          rotationChanged || !this.isInUse() ? this.hide.bind(this) : null,
       });
       this.show();
       return;
@@ -241,7 +225,6 @@ class TextLayerBuilder {
       container: this.div,
       viewport,
     });
-    this.#rotation = viewport.rotation; // [minerva]
 
     const { textDivs, textContentItemsStr } = this.#textLayer;
     // [minerva] Filled in once rendered, see `#decorate()`.
@@ -353,6 +336,8 @@ class TextLayerBuilder {
   cancel() {
     this.#textLayer?.cancel();
     this.#textLayer = null;
+    this.#renderingDone = false;
+    this.div.replaceChildren();
 
     this.highlighter?.disable();
     this.accessibilityManager?.disable();
@@ -492,18 +477,18 @@ class TextLayerBuilder {
     this.#selectedTextLayers?.delete(textLayerDiv); // [minerva]
 
     if (this.#textLayers.size === 0) {
-      this.#selectionChangeAbortController?.abort();
-      this.#selectionChangeAbortController = null;
+      this.#selectionChangeAC?.abort();
+      this.#selectionChangeAC = null;
       this.#hideSelectionCatcher(); // [minerva]
     }
   }
 
   static #enableGlobalSelectionListener() {
-    if (this.#selectionChangeAbortController) {
+    if (this.#selectionChangeAC) {
       // document-level event listeners already installed
       return;
     }
-    this.#selectionChangeAbortController = new AbortController();
+    this.#selectionChangeAC = new AbortController();
     // [minerva] Not tied to the `abortSignal` of whichever text layer happened
     // to install the listeners: they serve every text layer of every viewer on
     // the page, so aborting that one viewer's signal removed them for all the
@@ -511,7 +496,7 @@ class TextLayerBuilder {
     // re-installed. They go when the last text layer is cancelled, which
     // `PDFViewer.setDocument()` and `PDFViewer.destroy()` now do for all of a
     // viewer's pages.
-    const { signal } = this.#selectionChangeAbortController;
+    const { signal } = this.#selectionChangeAC;
 
     // [minerva] This runs for *every* registered text layer (up to the page
     // cache size per viewer) on every document pointerup, every keyup and every
@@ -580,7 +565,7 @@ class TextLayerBuilder {
 
     if (typeof PDFJSDev === "undefined" || !PDFJSDev.test("MOZCENTRAL")) {
       // eslint-disable-next-line no-var
-      var isFirefox, prevRange;
+      var isFirefoxOrModernChromium, prevRange;
     }
 
     document.addEventListener(
@@ -600,6 +585,13 @@ class TextLayerBuilder {
         const activeTextLayers = new Set();
         for (let i = 0; i < selection.rangeCount; i++) {
           const range = selection.getRangeAt(i);
+          if (range.collapsed && !isPointerDown) {
+            // A click's selectionchange can arrive after pointerup and restore
+            // the selecting class. Ignore its collapsed range.
+            // Keep non-collapsed ranges: Firefox selection caret drags can
+            // change them without dispatching pointerdown.
+            continue;
+          }
           for (const textLayerDiv of this.#textLayers.keys()) {
             if (
               !activeTextLayers.has(textLayerDiv) &&
@@ -627,22 +619,38 @@ class TextLayerBuilder {
         if (typeof PDFJSDev !== "undefined" && PDFJSDev.test("MOZCENTRAL")) {
           return;
         }
-        if (typeof PDFJSDev === "undefined" || !PDFJSDev.test("CHROME")) {
-          isFirefox ??=
-            getComputedStyle(
-              this.#textLayers.values().next().value
-            ).getPropertyValue("-moz-user-select") === "none";
+        if (isFirefoxOrModernChromium === undefined) {
+          if (typeof PDFJSDev === "undefined" || !PDFJSDev.test("CHROME")) {
+            isFirefoxOrModernChromium =
+              getComputedStyle(
+                this.#textLayers.values().next().value
+              ).getPropertyValue("-moz-user-select") === "none";
+          }
+          if (
+            (typeof PDFJSDev !== "undefined" && PDFJSDev.test("CHROME")) ||
+            !isFirefoxOrModernChromium
+          ) {
+            // navigator.userAgentData is only available in secure contexts
+            const chromiumVersion = navigator.userAgentData
+              ? navigator.userAgentData.brands.find(
+                  ({ brand }) => brand === "Chromium"
+                )?.version
+              : /\bChrome\/(\d+)\b/.exec(navigator.userAgent)?.[1];
 
-          if (isFirefox) {
-            return;
+            isFirefoxOrModernChromium =
+              !!chromiumVersion && parseInt(chromiumVersion, 10) >= 148;
           }
         }
-        // In non-Firefox browsers, when hovering over an empty space (thus,
-        // on .endOfContent), the selection will expand to cover all the
-        // text between the current selection and .endOfContent. By moving
-        // .endOfContent to right after (or before, depending on which side
-        // of the selection the user is moving), we limit the selection jump
-        // to at most cover the enteirety of the <span> where the selection
+        if (isFirefoxOrModernChromium) {
+          return;
+        }
+
+        // In browsers other than Firefox or Chromium 148+, when hovering over
+        // an empty space (thus, on .endOfContent), the selection will expand to
+        // cover all the text between the current selection and .endOfContent.
+        // By moving .endOfContent to right after (or before, depending on which
+        // side of the selection the user is moving), we limit the selection
+        // jump to at most cover the entirety of the <span> where the selection
         // is being modified.
         const range = selection.getRangeAt(0);
         const modifyStart =

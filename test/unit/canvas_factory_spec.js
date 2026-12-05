@@ -15,10 +15,8 @@
 
 // [minerva] `BaseCanvasFactory` is a local addition, used only by the
 // per-canvas `willReadFrequently` specs at the end of this file.
-import {
-  BaseCanvasFactory,
-  DOMCanvasFactory,
-} from "../../src/display/canvas_factory.js";
+import { BaseCanvasFactory } from "../../src/display/canvas_factory.js";
+import { DOMCanvasFactory } from "../../src/display/dom_canvas_factory.js";
 import { isNodeJS } from "../../src/shared/util.js";
 
 describe("canvas_factory", function () {
@@ -37,12 +35,12 @@ describe("canvas_factory", function () {
       // Invalid width.
       expect(function () {
         return canvasFactory.create(-1, 1);
-      }).toThrow(new Error("Invalid canvas size"));
+      }).toThrowError("Invalid canvas size");
 
       // Invalid height.
       expect(function () {
         return canvasFactory.create(1, -1);
-      }).toThrow(new Error("Invalid canvas size"));
+      }).toThrowError("Invalid canvas size");
     });
 
     it("`create` should return a canvas if the dimensions are valid", function () {
@@ -62,7 +60,7 @@ describe("canvas_factory", function () {
 
       expect(function () {
         return canvasFactory.reset(canvasAndContext, 20, 40);
-      }).toThrow(new Error("Canvas is not specified"));
+      }).toThrowError("Canvas is not specified");
     });
 
     it("`reset` should throw an error if the dimensions are invalid", function () {
@@ -71,12 +69,12 @@ describe("canvas_factory", function () {
       // Invalid width.
       expect(function () {
         return canvasFactory.reset(canvasAndContext, -1, 1);
-      }).toThrow(new Error("Invalid canvas size"));
+      }).toThrowError("Invalid canvas size");
 
       // Invalid height.
       expect(function () {
         return canvasFactory.reset(canvasAndContext, 1, -1);
-      }).toThrow(new Error("Invalid canvas size"));
+      }).toThrowError("Invalid canvas size");
     });
 
     it("`reset` should alter the canvas/context if the dimensions are valid", function () {
@@ -97,7 +95,7 @@ describe("canvas_factory", function () {
     it("`destroy` should throw an error if no canvas is provided", function () {
       expect(function () {
         return canvasFactory.destroy({});
-      }).toThrow(new Error("Canvas is not specified"));
+      }).toThrowError("Canvas is not specified");
     });
 
     it("`destroy` should clear the canvas/context", function () {
@@ -109,8 +107,8 @@ describe("canvas_factory", function () {
       canvasFactory.destroy(canvasAndContext);
 
       const { canvas, context } = canvasAndContext;
-      expect(canvas).toBe(null);
-      expect(context).toBe(null);
+      expect(canvas).toBeNull();
+      expect(context).toBeNull();
     });
   });
 
@@ -122,9 +120,7 @@ describe("canvas_factory", function () {
         return {
           width,
           height,
-          getContext(contextType, options) {
-            return { contextType, options };
-          },
+          getContext: (contextType, options) => ({ contextType, options }),
         };
       }
     }

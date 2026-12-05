@@ -14,6 +14,7 @@
  */
 
 import { BBOX_INIT, FeatureTest, Util } from "../shared/util.js";
+import { getCurrentTransform } from "./display_utils.js";
 import { MathClamp } from "../shared/math_clamp.js";
 
 const FORCED_DEPENDENCY_LABEL = "__forcedDependency";
@@ -25,6 +26,34 @@ function expandBBox(array, index, minX, minY, maxX, maxY) {
   array[index * 4 + 1] = Math.min(array[index * 4 + 1], minY);
   array[index * 4 + 2] = Math.max(array[index * 4 + 2], maxX);
   array[index * 4 + 3] = Math.max(array[index * 4 + 3], maxY);
+}
+
+// If a scaling factor is negative then min and max must be swapped.
+function scaleCharBBox(scaleX, scaleY, x, y, bbox) {
+  let temp;
+  if (scaleX) {
+    if (scaleX < 0) {
+      temp = bbox[0];
+      bbox[0] = bbox[2];
+      bbox[2] = temp;
+    }
+    bbox[0] *= scaleX;
+    bbox[2] *= scaleX;
+
+    if (scaleY < 0) {
+      temp = bbox[1];
+      bbox[1] = bbox[3];
+      bbox[3] = temp;
+    }
+    bbox[1] *= scaleY;
+    bbox[3] *= scaleY;
+  } else {
+    bbox.fill(0);
+  }
+  bbox[0] += x;
+  bbox[1] += y;
+  bbox[2] += x;
+  bbox[3] += y;
 }
 
 // This is computed rathter than hard-coded to keep into
@@ -39,6 +68,17 @@ class BBoxReader {
   constructor(bboxes, coords) {
     this.#bboxes = bboxes;
     this.#coords = coords;
+  }
+
+  static fromBuffer(buffer) {
+    return new BBoxReader(
+      new Uint32Array(buffer),
+      new Uint8ClampedArray(buffer)
+    );
+  }
+
+  get buffer() {
+    return this.#bboxes.buffer;
   }
 
   get length() {
@@ -159,10 +199,7 @@ class CanvasBBoxTracker {
   }
 
   getOpenMarker() {
-    if (this._savesStack.length === 0) {
-      return null;
-    }
-    return this._savesStack.at(-1);
+    return this._savesStack.length === 0 ? null : this._savesStack.at(-1);
   }
 
   recordCloseMarker(opIdx, onSavePopped) {
@@ -274,6 +311,11 @@ class CanvasBBoxTracker {
 
   /**
    * @param {number} idx
+   * @param {boolean} [preserve=false] - When false, the pending bounding box
+   *   is cleared once recorded; pass true to keep it for subsequent
+   *   operations.
+   * @param {Iterable<Iterable<number>>} [dependencyLists] - Groups of operation
+   *   indices whose bounding boxes are also expanded to cover this operation.
    */
   recordOperation(idx, preserve = false, dependencyLists) {
     if (this._pendingBBoxIdx !== idx) {
@@ -612,7 +654,7 @@ class CanvasDependencyTracker {
         computedBBox = [0, 0, 0, 0];
         Util.axialAlignedBoundingBox(fontBBox, font.fontMatrix, computedBBox);
         if (scale !== 1 || x !== 0 || y !== 0) {
-          Util.scaleMinMax([scale, 0, 0, -scale, x, y], computedBBox);
+          scaleCharBBox(scale, -scale, x, y, computedBBox);
         }
 
         if (isBBoxTrustworthy) {
@@ -706,6 +748,8 @@ class CanvasDependencyTracker {
 
   /**
    * @param {number} idx
+   * @param {boolean} [preserve=false] - When false, the pending dependencies
+   *   are cleared once recorded; pass true to keep them for later operations.
    */
   recordOperation(idx, preserve = false) {
     this.recordDependencies(idx, [FORCED_DEPENDENCY_LABEL]);
@@ -771,7 +815,6 @@ class CanvasDependencyTracker {
  * Used to track dependencies of nested operations list, that
  * should actually all map to the index of the operation that
  * contains the nested list.
- *
  * @implements {CanvasDependencyTracker}
  */
 class CanvasNestedDependencyTracker {
@@ -996,7 +1039,6 @@ class CanvasNestedDependencyTracker {
 
   /**
    * @param {number} idx
-   * @param {SimpleDependency[]} dependencyNames
    */
   recordOperation(idx) {
     this.#dependencyTracker.recordOperation(this.#opIdx, true);
@@ -1078,7 +1120,7 @@ const Dependencies = {
     "sameLineText",
   ],
   transform: ["transform"],
-  transformAndFill: ["transform", "fillColor"],
+  transformAndFill: ["transform", "filter", "fillColor"],
 };
 
 /**
@@ -1121,7 +1163,7 @@ class CanvasImagesTracker {
       this.#coords = newCoords;
     }
 
-    const transform = Util.domMatrixToTransform(ctx.getTransform());
+    const transform = getCurrentTransform(ctx);
 
     // We want top left, bottom left, top right.
     // (0, 0) is the bottom left corner.
@@ -1227,10 +1269,33 @@ class CanvasImagesTracker {
   }
 }
 
+function createCanvasTrackers(
+  canvas,
+  operationsCount,
+  {
+    recordOperations = false,
+    recordImages = false,
+    recordDebugMetadata = false,
+  }
+) {
+  const bboxTracker =
+    recordOperations || recordImages
+      ? new CanvasBBoxTracker(canvas, operationsCount)
+      : null;
+  return {
+    dependencyTracker: recordOperations
+      ? new CanvasDependencyTracker(bboxTracker, recordDebugMetadata)
+      : bboxTracker,
+    imagesTracker: recordImages ? new CanvasImagesTracker(canvas) : null,
+  };
+}
+
 export {
+  BBoxReader,
   CanvasBBoxTracker,
   CanvasDependencyTracker,
   CanvasImagesTracker,
   CanvasNestedDependencyTracker,
+  createCanvasTrackers,
   Dependencies,
 };

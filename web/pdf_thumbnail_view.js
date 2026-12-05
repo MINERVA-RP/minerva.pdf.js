@@ -16,7 +16,7 @@
 // eslint-disable-next-line max-len
 /** @typedef {import("../src/display/optional_content_config").OptionalContentConfig} OptionalContentConfig */
 // eslint-disable-next-line max-len
-/** @typedef {import("../src/display/display_utils").PageViewport} PageViewport */
+/** @typedef {import("../src/display/page_viewport").PageViewport} PageViewport */
 /** @typedef {import("./event_utils").EventBus} EventBus */
 // eslint-disable-next-line max-len
 /** @typedef {import("./pdf_rendering_queue").PDFRenderingQueue} PDFRenderingQueue */
@@ -30,7 +30,7 @@ const MAX_NUM_SCALING_STEPS = 3;
 const THUMBNAIL_WIDTH = 126; // px
 
 /**
- * @typedef {Object} PDFThumbnailViewOptions
+ * @typedef {object} PDFThumbnailViewOptions
  * @property {HTMLDivElement} container - The viewer element.
  * @property {EventBus} eventBus - The application event bus.
  * @property {number} id - The thumbnail's unique ID (normally its number).
@@ -46,7 +46,7 @@ const THUMBNAIL_WIDTH = 126; // px
  * @property {number} [maxCanvasDim] - The maximum supported canvas dimension,
  *   in either width or height. Use `-1` for no limit.
  *   The default value is 32767.
- * @property {Object} [pageColors] - Overwrites background and foreground colors
+ * @property {object} [pageColors] - Overwrites background and foreground colors
  *   with user defined ones in order to improve readability in high contrast
  *   mode.
  */
@@ -171,12 +171,7 @@ class PDFThumbnailView extends RenderableView {
       "data-l10n-id",
       "pdfjs-views-manager-paste-button-after"
     );
-    pasteButton.setAttribute(
-      "data-l10n-args",
-      JSON.stringify({
-        page: this.pageLabel ?? this.id,
-      })
-    );
+    pasteButton.setAttribute("data-l10n-args", this.#getPageL10nArgs());
     const span = document.createElement("span");
     span.setAttribute("data-l10n-id", "pdfjs-views-manager-paste-button-label");
     pasteButton.append(span);

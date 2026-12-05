@@ -16,7 +16,7 @@
 /** @typedef {import("../src/display/api").PDFDocumentProxy} PDFDocumentProxy */
 /** @typedef {import("../src/display/api").PDFPageProxy} PDFPageProxy */
 // eslint-disable-next-line max-len
-/** @typedef {import("../src/display/display_utils").PageViewport} PageViewport */
+/** @typedef {import("../src/display/page_viewport").PageViewport} PageViewport */
 // eslint-disable-next-line max-len
 /** @typedef {import("../src/display/optional_content_config").OptionalContentConfig} OptionalContentConfig */
 /** @typedef {import("./event_utils").EventBus} EventBus */
@@ -75,6 +75,7 @@ import {
 } from "./ui_utils.js";
 import { AppOptions } from "./app_options.js"; // [minerva]
 import { GenericL10n } from "web-null_l10n";
+import { internalOpt } from "./internal_evt.js";
 import { PDFPageView } from "./pdf_page_view.js";
 import { PDFRenderingQueue } from "./pdf_rendering_queue.js";
 import { RenderingStates } from "./renderable_view.js";
@@ -116,7 +117,7 @@ function normalizeFitPadding(value) {
 }
 
 /**
- * @typedef {Object} PDFViewerOptions
+ * @typedef {object} PDFViewerOptions
  * @property {HTMLDivElement} container - The container for the viewer element.
  * @property {HTMLDivElement} [viewer] - The viewer element.
  * @property {EventBus} eventBus - The application event bus.
@@ -161,6 +162,9 @@ function normalizeFitPadding(value) {
  *   `maxCanvasDim`, it will draw a second canvas on top of the CSS-zoomed one,
  *   that only renders the part of the page that is close to the viewport.
  *   The default value is `true`.
+ * @property {boolean} [enableSelectionRendering] - Enables rendering of text
+ *   selections in the draw layer.
+ *   The default value is `true`.
  * @property {number} [imagesRightClickMinSize] - All images whose width and
  *  height are at least this value (in pixels) will be lazily inserted in the
  *  dom to allow right-clicking and saving them. Use `-1` to disable this.
@@ -171,7 +175,7 @@ function normalizeFitPadding(value) {
  * @property {L10n} [l10n] - Localization service.
  * @property {boolean} [enablePermissions] - Enables PDF document permissions,
  *   when they exist. The default value is `false`.
- * @property {Object} [pageColors] - Overwrites background and foreground colors
+ * @property {object} [pageColors] - Overwrites background and foreground colors
  *   with user defined ones in order to improve readability in high contrast
  *   mode.
  * @property {boolean} [supportsPinchToZoom] - Enable zooming on pinch gesture.
@@ -271,13 +275,13 @@ function normalizeFitPadding(value) {
  */
 
 /**
- * @typedef {Object} FitPadding
+ * @typedef {object} FitPadding
  * @property {number} h - The horizontal space, in CSS pixels.
  * @property {number} v - The vertical space, in CSS pixels.
  */
 
 /**
- * @typedef {Object} TextLayerOptions
+ * @typedef {object} TextLayerOptions
  * @property {TextDecorator} [textDecorator] - See `TextLayerBuilder`.
  * @property {TextContentHandler} [textContentHandler] - See
  *   `TextLayerBuilder`.
@@ -287,7 +291,7 @@ function normalizeFitPadding(value) {
  */
 
 /**
- * @typedef {Object} FindMatchScroll
+ * @typedef {object} FindMatchScroll
  * @property {number} [viewportFraction] - Where the match lands: this fraction
  *   of the container's height (below its `scroll-padding-top`, see
  *   `scrollPageIntoView`) from the top. The default value is `0`.
@@ -476,15 +480,20 @@ class PDFViewer {
 
   #abortSignal = null;
 
-  #eventAbortController = null;
+  #eventAC = null;
 
   #minDurationToUpdateCanvas = 0;
 
   #mlManager = null;
 
+  // The scroll position wanted by `panBy`, with its fractions.
+  #panPosition = [NaN, NaN];
+
   #printingAllowed = true;
 
   #scrollTimeoutId = null;
+
+  #staleLocation = false;
 
   #switchAnnotationEditorModeAC = null;
 
@@ -664,6 +673,7 @@ class PDFViewer {
     this.enableDetailCanvas = options.enableDetailCanvas ?? true;
     this.enableOptimizedPartialRendering =
       options.enableOptimizedPartialRendering ?? false;
+    this.enableSelectionRendering = options.enableSelectionRendering !== false;
     this.imagesRightClickMinSize = options.imagesRightClickMinSize ?? -1;
     this.l10n = options.l10n;
     if (typeof PDFJSDev === "undefined" || PDFJSDev.test("GENERIC")) {
@@ -755,7 +765,7 @@ class PDFViewer {
 
     // Trigger API-cleanup, once thumbnail rendering has finished,
     // if the relevant pageView is *not* cached in the buffer.
-    this.eventBus._on(
+    this.eventBus.on(
       "thumbnailrendered",
       ({ pageNumber, pdfPage }) => {
         const pageView = this._pages[pageNumber - 1];
@@ -763,7 +773,8 @@ class PDFViewer {
           pdfPage?.cleanup();
         }
       },
-      { signal: this.#destroyAC.signal } // [minerva] Removed by `destroy()`.
+      // [minerva] Removed by `destroy()`.
+      { signal: this.#destroyAC.signal, ...internalOpt }
     );
 
     if (
@@ -801,6 +812,25 @@ class PDFViewer {
   }
 
   /**
+   * Clear text selections within the viewer.
+   */
+  clearSelection() {
+    const selection = document.getSelection();
+    if (!selection || selection.isCollapsed) {
+      return;
+    }
+
+    for (let i = 0, ii = selection.rangeCount; i < ii; i++) {
+      if (selection.getRangeAt(i).intersectsNode(this.viewer)) {
+        // `empty()` is non-standard; `removeAllRanges()` is the standard API.
+        selection.removeAllRanges?.();
+        selection.empty?.();
+        return;
+      }
+    }
+  }
+
+  /**
    * @type {boolean}
    */
   get renderForms() {
@@ -830,6 +860,9 @@ class PDFViewer {
     }
     if (!this.pdfDocument) {
       return;
+    }
+    if (this._currentPageNumber !== val) {
+      this.clearSelection();
     }
     // The intent can be to just reset a scroll position and/or scale.
     if (!this._setCurrentPageNumber(val, /* resetCurrentPageView = */ true)) {
@@ -890,6 +923,9 @@ class PDFViewer {
         page = i + 1;
       }
     }
+    if (this._currentPageNumber !== page) {
+      this.clearSelection();
+    }
     // The intent can be to just reset a scroll position and/or scale.
     if (!this._setCurrentPageNumber(page, /* resetCurrentPageView = */ true)) {
       console.error(`currentPageLabel: "${val}" is not a valid page.`);
@@ -926,7 +962,8 @@ class PDFViewer {
   }
 
   /**
-   * @param val - The scale of the pages (in percent or predefined value).
+   * @param {string} val - The scale of the pages (in percent or predefined
+   *   value).
    */
   set currentScaleValue(val) {
     if (!this.pdfDocument) {
@@ -960,6 +997,7 @@ class PDFViewer {
     if (this._pagesRotation === rotation) {
       return; // The rotation didn't change.
     }
+    this.clearSelection();
     this._pagesRotation = rotation;
     this.#clearZoomPreview(); // [minerva] See `previewScale()`.
 
@@ -1028,23 +1066,24 @@ class PDFViewer {
       },
       // [minerva] See the `deferHiddenLayers` option; `true` until the first
       // `update()`.
-      isPageVisible(id) {
-        return self.#visibleIds?.has(id) ?? true;
-      },
+      isPageVisible: id => self.#visibleIds?.has(id) ?? true,
       // [minerva] See the `textLayerOptions` option.
       get textLayerOptions() {
         return self.#textLayerOptions;
       },
       // [minerva] See `TextLayerBuilder`'s `selectedText` option.
-      selectedText(selection) {
-        return self.#selectedText(selection);
-      },
+      selectedText: selection => self.#selectedText(selection),
     });
+  }
+
+  #setPrintingAllowed(isAllowed) {
+    this.#printingAllowed = isAllowed;
+    this.eventBus.dispatch("printingallowed", { source: this, isAllowed });
   }
 
   /**
    * Currently only *some* permissions are supported.
-   * @returns {Object}
+   * @returns {object}
    */
   #initializePermissions(permissions) {
     const params = {
@@ -1053,37 +1092,29 @@ class PDFViewer {
       textLayerMode: this.#textLayerMode,
     };
     if (!permissions) {
-      this.#printingAllowed = true;
-      this.eventBus.dispatch("printingallowed", {
-        source: this,
-        isAllowed: this.#printingAllowed,
-      });
-
+      this.#setPrintingAllowed(true);
       return params;
     }
 
-    this.#printingAllowed =
-      permissions.includes(PermissionFlag.PRINT_HIGH_QUALITY) ||
-      permissions.includes(PermissionFlag.PRINT);
-    this.eventBus.dispatch("printingallowed", {
-      source: this,
-      isAllowed: this.#printingAllowed,
-    });
+    this.#setPrintingAllowed(
+      permissions.has(PermissionFlag.PRINT_HIGH_QUALITY) ||
+        permissions.has(PermissionFlag.PRINT)
+    );
 
     if (
-      !permissions.includes(PermissionFlag.COPY) &&
+      !permissions.has(PermissionFlag.COPY) &&
       this.#textLayerMode === TextLayerMode.ENABLE
     ) {
       params.textLayerMode = TextLayerMode.ENABLE_PERMISSIONS;
     }
 
-    if (!permissions.includes(PermissionFlag.MODIFY_CONTENTS)) {
+    if (!permissions.has(PermissionFlag.MODIFY_CONTENTS)) {
       params.annotationEditorMode = AnnotationEditorType.DISABLE;
     }
 
     if (
-      !permissions.includes(PermissionFlag.MODIFY_ANNOTATIONS) &&
-      !permissions.includes(PermissionFlag.FILL_INTERACTIVE_FORMS) &&
+      !permissions.has(PermissionFlag.MODIFY_ANNOTATIONS) &&
+      !permissions.has(PermissionFlag.FILL_INTERACTIVE_FORMS) &&
       this.#annotationMode === AnnotationMode.ENABLE_FORMS
     ) {
       params.annotationMode = AnnotationMode.ENABLE;
@@ -1348,8 +1379,7 @@ class PDFViewer {
   }
 
   /**
-   * @param {PDFDocumentProxy|null} pdfDocument - The document to display, or
-   *   `null` to close the current one. ([minerva] `null` added to the type.)
+   * @param {PDFDocumentProxy|null} pdfDocument
    */
   setDocument(pdfDocument) {
     if (this.pdfDocument) {
@@ -1365,8 +1395,9 @@ class PDFViewer {
       this.#annotationEditorUIManager?.destroy();
       this.#annotationEditorUIManager = null;
 
-      this.#annotationEditorMode = AnnotationEditorType.NONE;
-
+      if (this.#annotationEditorMode !== AnnotationEditorType.DISABLE) {
+        this.#annotationEditorMode = AnnotationEditorType.NONE;
+      }
       this.#printingAllowed = true;
     }
 
@@ -1381,13 +1412,16 @@ class PDFViewer {
       intent: "display",
     });
     const permissionsPromise = this.#enablePermissions
-      ? pdfDocument.getPermissions()
+      ? pdfDocument.getPermissions().catch(reason => {
+          console.error("getPermissions", reason);
+        })
       : Promise.resolve();
 
     const { eventBus, pageColors, viewer } = this;
 
-    this.#eventAbortController = new AbortController();
-    const { signal } = this.#eventAbortController;
+    this.#eventAC = new AbortController();
+    const { signal } = this.#eventAC;
+    const evtOpts = { signal, ...internalOpt };
 
     // [minerva] See `#selectedText()`.
     document.addEventListener(
@@ -1424,7 +1458,7 @@ class PDFViewer {
       // evicted from the buffer and destroyed even if we pause its rendering.
       this.#buffer.push(pageView);
     };
-    eventBus._on("pagerender", onBeforeDraw, { signal });
+    eventBus.on("pagerender", onBeforeDraw, evtOpts);
 
     const onAfterDraw = evt => {
       if (evt.cssTransform || evt.isDetailView) {
@@ -1432,9 +1466,9 @@ class PDFViewer {
       }
       this._onePageRenderedCapability.resolve({ timestamp: evt.timestamp });
 
-      eventBus._off("pagerendered", onAfterDraw); // Remove immediately.
+      eventBus.off("pagerendered", onAfterDraw); // Remove immediately.
     };
-    eventBus._on("pagerendered", onAfterDraw, { signal });
+    eventBus.on("pagerendered", onAfterDraw, evtOpts);
 
     // Fetch a single page so we can get a viewport that will be the default
     // viewport for all pages
@@ -1453,6 +1487,8 @@ class PDFViewer {
           const element = (this.#hiddenCopyElement =
             document.createElement("div"));
           element.id = "hiddenCopyElement";
+          element.style.cssText =
+            "position:absolute;top:0;left:0;width:0;height:0;display:none";
           viewer.before(element);
         }
 
@@ -1478,7 +1514,11 @@ class PDFViewer {
               this.#enableNewAltTextWhenAddingImage,
               this.#mlManager,
               this.#editorUndoBar,
-              this.#supportsPinchToZoom
+              this.#supportsPinchToZoom,
+              // GeckoView's toolbar sticks out of the editor.
+              typeof PDFJSDev === "undefined"
+                ? window.isGECKOVIEW
+                : PDFJSDev.test("GECKOVIEW")
             );
             eventBus.dispatch("annotationeditoruimanager", {
               source: this,
@@ -1551,6 +1591,7 @@ class PDFViewer {
             enableDetailCanvas: this.enableDetailCanvas,
             enableOptimizedPartialRendering:
               this.enableOptimizedPartialRendering,
+            enableSelectionRendering: this.enableSelectionRendering,
             imagesRightClickMinSize: this.imagesRightClickMinSize,
             recordImageCoordinates: this.#recordImageCoordinates, // [minerva]
             pageColors,
@@ -1577,7 +1618,7 @@ class PDFViewer {
           this._updateSpreadMode();
         }
 
-        eventBus._on(
+        eventBus.on(
           "annotationeditorlayerrendered",
           evt => {
             if (this.#annotationEditorUIManager) {
@@ -1588,7 +1629,7 @@ class PDFViewer {
               });
             }
           },
-          { once: true, signal }
+          { once: true, signal, ...internalOpt }
         );
 
         // [minerva] The loop below can outlive the document (its pauses span
@@ -1811,9 +1852,9 @@ class PDFViewer {
     }
     if (!labels) {
       this._pageLabels = null;
-    } else if (
-      !(Array.isArray(labels) && this.pdfDocument.numPages === labels.length)
-    ) {
+    } else if (!(
+      Array.isArray(labels) && this.pdfDocument.numPages === labels.length
+    )) {
       this._pageLabels = null;
       console.error(`setPageLabels: Invalid page labels.`);
     } else {
@@ -1850,8 +1891,8 @@ class PDFViewer {
       pages: [],
     };
 
-    this.#eventAbortController?.abort();
-    this.#eventAbortController = null;
+    this.#eventAC?.abort();
+    this.#eventAC = null;
 
     // Remove the pages from the DOM...
     this.viewer.textContent = "";
@@ -1876,6 +1917,8 @@ class PDFViewer {
       state = this.#scrollModePageState,
       viewer = this.viewer;
 
+    // Pause translation when inserting the new page in the DOM.
+    this.l10n.pause();
     // Temporarily remove all the pages from the DOM...
     viewer.textContent = "";
     // ... and clear out the active ones.
@@ -1926,6 +1969,7 @@ class PDFViewer {
       }
       viewer.append(spread);
     }
+    this.l10n.resume();
 
     state.scrollDown = pageNumber >= state.previousPageNumber;
     state.previousPageNumber = pageNumber;
@@ -1949,12 +1993,14 @@ class PDFViewer {
 
   /**
    * @param {PDFPageView} pageView
-   * @param {Object} [pageSpot]
-   * @param {Object} [options] - ([minerva]) `useScrollPadding`: leave the
-   *   container's `scroll-padding-top` above the spot (see
-   *   `scrollPageIntoView`); `viewportFraction`: land the spot this fraction
-   *   of the container's height (below that padding) from its top;
-   *   `behavior`: see `scrollIntoView` in ui_utils.js.
+   * @param {object} [pageSpot]
+   * @param {object} [options] - ([minerva])
+   * @param {boolean} [options.useScrollPadding] - Leave the container's
+   *   `scroll-padding-top` above the spot (see `scrollPageIntoView`).
+   * @param {number} [options.viewportFraction] - Land the spot this fraction
+   *   of the container's height (below that padding) from its top.
+   * @param {string | null} [options.behavior] - See `scrollIntoView` in
+   *   ui_utils.js.
    */
   #scrollIntoView(
     pageView,
@@ -2036,6 +2082,50 @@ class PDFViewer {
     );
   }
 
+  /**
+   * Scroll the viewer by the given gesture deltas: like `GrabToPan` does, the
+   * content follows the gesture.
+   * @param {number} dx - Horizontal delta.
+   * @param {number} dy - Vertical delta.
+   */
+  panBy(dx, dy) {
+    const { container } = this;
+    const position = this.#panPosition;
+    const { scrollLeft, scrollTop } = container;
+
+    // Keep the fractions which the browser dropped when it snapped the offsets
+    // to the device pixels, else they'd be lost on every move and the content
+    // would drift away from the gesture. Anything else which moved the
+    // container, e.g. a scale update or a boundary being hit, wins: the
+    // comparison is false as long as the position is unknown, hence NaN.
+    const left =
+      (Math.abs(scrollLeft - position[0]) < 1 ? position[0] : scrollLeft) - dx;
+    const top =
+      (Math.abs(scrollTop - position[1]) < 1 ? position[1] : scrollTop) - dy;
+    position[0] = left;
+    position[1] = top;
+    container.scrollLeft = left;
+    container.scrollTop = top;
+    this.#staleLocation = true;
+  }
+
+  /**
+   * Recompute `this._location` when a panning invalidated it.
+   *
+   * It's normally refreshed on an animation frame, hence panning several times
+   * in a row, e.g. once per touch move, leaves it behind: restoring the
+   * position from it would then undo those pannings.
+   */
+  #refreshLocation() {
+    if (!this.#staleLocation) {
+      return;
+    }
+    const { first } = this._getVisiblePages();
+    if (first) {
+      this._updateLocation(first);
+    }
+  }
+
   #setScaleUpdatePages(
     newScale,
     newValue,
@@ -2044,6 +2134,7 @@ class PDFViewer {
       preset = false,
       drawingDelay = -1,
       origin = null,
+      pan = null,
       anchor = null, // [minerva] See `commitScale()`.
     }
   ) {
@@ -2057,6 +2148,14 @@ class PDFViewer {
     this._currentScaleValue = newValue.toString();
 
     if (this.#isSameScale(newScale)) {
+      // [minerva] A preview can have moved the pages without scaling them.
+      if (!noScroll) {
+        this.#scrollToZoomAnchor(anchor);
+      }
+      if (pan && !noScroll) {
+        // Preserve panning when zoom is rounded or clamped away.
+        this.panBy(pan[0], pan[1]);
+      }
       if (preset) {
         this.eventBus.dispatch("scalechanging", {
           source: this,
@@ -2064,12 +2163,9 @@ class PDFViewer {
           presetValue: newValue,
         });
       }
-      // [minerva] A preview can have moved the pages without scaling them.
-      if (!noScroll) {
-        this.#scrollToZoomAnchor(anchor);
-      }
       return;
     }
+    this.clearSelection();
 
     this.viewer.style.setProperty(
       "--scale-factor",
@@ -2099,12 +2195,19 @@ class PDFViewer {
     this._currentScale = newScale;
 
     // [minerva] With an anchor (`commitScale()`, `updateScale()`'s `origin`),
-    // one scroll keeps what is under it in place (`#scrollToZoomAnchor()`).
-    // Upstream scrolled to the location, then shifted the scroll position by
-    // the `origin`'s offset from `containerTopLeft` (an offset from the
-    // container's `offsetParent`, not the client coordinates `origin` is given
-    // in) times the scale change, as if the gaps between the pages scaled too.
-    if (!noScroll && !this.#scrollToZoomAnchor(anchor)) {
+    // one scroll keeps what is under it in place (`#scrollToZoomAnchor()`),
+    // then the gesture movement (`pan`) is applied. Upstream scrolled to the
+    // location, then shifted the scroll position by the `origin`'s offset from
+    // `containerTopLeft` (an offset from the container's `offsetParent`, not
+    // the client coordinates `origin` is given in) times the scale change, as
+    // if the gaps between the pages scaled too.
+    if (!noScroll && this.#scrollToZoomAnchor(anchor)) {
+      if (pan) {
+        this.panBy(pan[0], pan[1]);
+      }
+    } else if (!noScroll) {
+      this.#refreshLocation();
+
       let page = this._currentPageNumber,
         dest;
       if (
@@ -2125,6 +2228,13 @@ class PDFViewer {
         destArray: dest,
         allowNegativeOffset: true,
       });
+      // The gesture movement, if any, is applied once `scrollPageIntoView`
+      // restored the position from `this._location`, and before `scalechanging`
+      // listeners update it. ([minerva] Without upstream's `origin` shift, see
+      // above.)
+      if (pan) {
+        this.panBy(pan[0], pan[1]);
+      }
     }
 
     this.eventBus.dispatch("scalechanging", {
@@ -2139,13 +2249,10 @@ class PDFViewer {
   }
 
   get #pageWidthScaleFactor() {
-    if (
-      this._spreadMode !== SpreadMode.NONE &&
+    return this._spreadMode !== SpreadMode.NONE &&
       this._scrollMode !== ScrollMode.HORIZONTAL
-    ) {
-      return 2;
-    }
-    return 1;
+      ? 2
+      : 1;
   }
 
   #setScale(value, options) {
@@ -2276,14 +2383,11 @@ class PDFViewer {
       return null;
     }
     const i = this._pageLabels.indexOf(label);
-    if (i < 0) {
-      return null;
-    }
-    return i + 1;
+    return i < 0 ? null : i + 1;
   }
 
   /**
-   * @typedef {Object} ScrollPageIntoViewParameters
+   * @typedef {object} ScrollPageIntoViewParameters
    * @property {number} pageNumber - The page number.
    * @property {Array} [destArray] - The original PDF destination array, in the
    *   format: <page-ref> </XYZ|/FitXXX> <args..>
@@ -2480,6 +2584,8 @@ class PDFViewer {
   }
 
   _updateLocation(firstPage) {
+    this.#staleLocation = false;
+
     const currentScale = this._currentScale;
     const currentScaleValue = this._currentScaleValue;
     const normalizedScaleValue =
@@ -2494,19 +2600,20 @@ class PDFViewer {
       container.scrollLeft - firstPage.x,
       container.scrollTop - firstPage.y
     );
-    const intLeft = Math.round(topLeft[0]);
-    const intTop = Math.round(topLeft[1]);
+    const [left, top] = topLeft;
 
     let pdfOpenParams = `#page=${pageNumber}`;
     if (!this.isInPresentationMode) {
-      pdfOpenParams += `&zoom=${normalizedScaleValue},${intLeft},${intTop}`;
+      pdfOpenParams +=
+        `&zoom=${normalizedScaleValue},` +
+        `${Math.round(left)},${Math.round(top)}`;
     }
 
     this._location = {
       pageNumber,
       scale: normalizedScaleValue,
-      top: intTop,
-      left: intLeft,
+      top,
+      left,
       rotation: this._pagesRotation,
       pdfOpenParams,
     };
@@ -2634,15 +2741,17 @@ class PDFViewer {
   }
 
   get isHorizontalScrollbarEnabled() {
-    return this.isInPresentationMode
-      ? false
-      : this.container.scrollWidth > this.container.clientWidth;
+    return (
+      !this.isInPresentationMode &&
+      this.container.scrollWidth > this.container.clientWidth
+    );
   }
 
   get isVerticalScrollbarEnabled() {
-    return this.isInPresentationMode
-      ? false
-      : this.container.scrollHeight > this.container.clientHeight;
+    return (
+      !this.isInPresentationMode &&
+      this.container.scrollHeight > this.container.clientHeight
+    );
   }
 
   _getVisiblePages() {
@@ -2899,6 +3008,7 @@ class PDFViewer {
     }
     this._previousScrollMode = this._scrollMode;
 
+    this.clearSelection();
     this._scrollMode = mode;
     this.eventBus.dispatch("scrollmodechanged", { source: this, mode });
 
@@ -2967,6 +3077,7 @@ class PDFViewer {
     if (!isValidSpreadMode(mode)) {
       throw new Error(`Invalid spread mode: ${mode}`);
     }
+    this.clearSelection();
     this._spreadMode = mode;
     this.eventBus.dispatch("spreadmodechanged", { source: this, mode });
 
@@ -2985,6 +3096,8 @@ class PDFViewer {
     if (this._scrollMode === ScrollMode.PAGE) {
       this.#ensurePageViewVisible();
     } else {
+      // Pause translation when updating the spread mode in the DOM.
+      this.l10n.pause();
       // Temporarily remove all the pages from the DOM.
       viewer.textContent = "";
 
@@ -3007,6 +3120,7 @@ class PDFViewer {
           spread.append(pages[i].div);
         }
       }
+      this.l10n.resume();
     }
 
     if (!pageNumber) {
@@ -3055,7 +3169,7 @@ class PDFViewer {
               }
             }
           } else {
-            for (let i = currentIndex + 1, ii = numPages; i < ii; i++) {
+            for (let i = currentIndex + 1; i < numPages; i++) {
               const currentId = yArray[i],
                 expectedId = yArray[i - 1] + 1;
               if (currentId > expectedId) {
@@ -3148,19 +3262,26 @@ class PDFViewer {
   }
 
   /**
-   * @typedef {Object} ChangeScaleOptions
+   * @typedef {object} ChangeScaleOptions
    * @property {number} [drawingDelay]
    * @property {number} [scaleFactor]
    * @property {number} [steps]
    * @property {Array} [origin] x and y coordinates of the scale
    *                            transformation origin.
+   * @property {Array<number>} [pan] - Horizontal and vertical gesture deltas.
    */
 
   /**
    * Changes the current zoom level by the specified amount.
    * @param {ChangeScaleOptions} [options]
    */
-  updateScale({ drawingDelay, scaleFactor = null, steps = null, origin }) {
+  updateScale({
+    drawingDelay,
+    scaleFactor = null,
+    steps = null,
+    origin,
+    pan = null,
+  }) {
     if (steps === null && scaleFactor === null) {
       throw new Error(
         "Invalid updateScale options: either `steps` or `scaleFactor` must be provided."
@@ -3181,7 +3302,7 @@ class PDFViewer {
       } while (--steps > 0);
     }
     newScale = MathClamp(newScale, MIN_SCALE, MAX_SCALE);
-    this.#setScale(newScale, { noScroll: false, drawingDelay, origin });
+    this.#setScale(newScale, { noScroll: false, drawingDelay, origin, pan });
   }
 
   /**
@@ -3285,7 +3406,7 @@ class PDFViewer {
   }
 
   /**
-   * @typedef {Object} AnnotationEditorModeOptions
+   * @typedef {object} AnnotationEditorModeOptions
    * @property {number} mode - The editor mode (none, FreeText, ink, ...).
    * @property {string|null} [editId] - ID of the existing annotation to edit.
    * @property {boolean} [isFromKeyboard] - True if the mode change is due to a
@@ -3367,11 +3488,11 @@ class PDFViewer {
         this.#cleanupSwitchAnnotationEditorMode();
         this.#switchAnnotationEditorModeAC = new AbortController();
         const signal = AbortSignal.any([
-          this.#eventAbortController.signal,
+          this.#eventAC.signal,
           this.#switchAnnotationEditorModeAC.signal,
         ]);
 
-        eventBus._on(
+        eventBus.on(
           "pagerendered",
           ({ pageNumber }) => {
             idsToRefresh.delete(pageNumber);
@@ -3382,7 +3503,7 @@ class PDFViewer {
               );
             }
           },
-          { signal }
+          { signal, ...internalOpt }
         );
         return;
       }
@@ -3431,8 +3552,7 @@ class PDFViewer {
    * even where the container keeps its layout while hidden, e.g. with
    * `visibility: hidden` or `content-visibility: hidden`, which still lets the
    * viewer see its pages as visible.
-   *
-   * @param {Object} [options]
+   * @param {object} [options]
    * @param {boolean} [options.keepVisible] - Keep the pages that are currently
    *   visible in the container. The default value is `false`.
    * @returns {number} The number of pages released.
@@ -3473,7 +3593,6 @@ class PDFViewer {
    * It ends with an `update()`, which renders them and anything else that is
    * still to render (lifting `releaseRenderingResources()`). During a scale
    * preview nothing is reset, as its commit renders the pages again anyway.
-   *
    * @returns {number} The number of pages to be rendered again.
    */
   redrawVisiblePages() {
@@ -3570,7 +3689,7 @@ class PDFViewer {
    * `update()` applies it, and with `prerenderPages` `forceRendering()` grows
    * the cache to it for the pages visible when it picks a page to render (see
    * `#growBuffer()`).
-   * @param {Object} [visible] - As returned by `_getVisiblePages()`; without
+   * @param {object} [visible] - As returned by `_getVisiblePages()`; without
    *   it, the size for a single visible page.
    * @returns {number}
    */
@@ -3597,7 +3716,7 @@ class PDFViewer {
    * that is now ahead: rendering the missing pages there would evict pages
    * that are still wanted, one after the other, each of them to be rendered
    * again. With the whole window kept, only pages outside it are evicted.
-   * @param {Object} visible - As returned by `_getVisiblePages()`.
+   * @param {object} visible - As returned by `_getVisiblePages()`.
    * @returns {Set<number>}
    */
   #getIdsToKeep(visible) {
@@ -3632,7 +3751,7 @@ class PDFViewer {
    * the `update()` it schedules. The window around them can then outgrow the
    * cache, and rendering never settles (see `#getBufferSize()`), the visible
    * pages blanking and redrawing in turn.
-   * @param {Object} visible - As returned by `_getVisiblePages()`.
+   * @param {object} visible - As returned by `_getVisiblePages()`.
    */
   #growBuffer(visible) {
     if (visible.views.length === 0) {
@@ -3753,8 +3872,9 @@ class PDFViewer {
    * [minerva] The scale for the named zoom value `value`, as `#setScale()`
    * computes it, without setting it.
    * @param {string} value
-   * @param {Object|null} [containerSize] - The `clientWidth` and `clientHeight`
-   *   to use instead of the container's (reading those can force a layout).
+   * @param {object | null} [containerSize] - The `clientWidth` and
+   *   `clientHeight` to use instead of the container's (reading those can
+   *   force a layout).
    * @returns {number|null} The scale (zero or negative when the container is
    *   too small, or isn't laid out), or `null` without a current page or for a
    *   value that isn't a named zoom value.
@@ -4054,7 +4174,7 @@ class PDFViewer {
   }
 
   /**
-   * @typedef {Object} ScalePreviewOptions
+   * @typedef {object} ScalePreviewOptions
    * @property {Array<number>} [origin] - The point to zoom around, in client
    *   coordinates (`[clientX, clientY]`, e.g. a pinch's midpoint or the mouse
    *   pointer): what is under it stays there. The default value is the centre
@@ -4083,7 +4203,6 @@ class PDFViewer {
    * thrown away. So pages that a preview scaled down brings into view stay
    * blank, unless they're already rendered (see the `prerenderPages` option).
    * A redraw postponed by a `drawingDelay` is postponed further.
-   *
    * @param {number} scale - The scale to show, limited by `clampScale()`.
    * @param {ScalePreviewOptions} [options]
    */
@@ -4149,7 +4268,7 @@ class PDFViewer {
    * layout read, of a layout that's up to date), and the container's
    * direction. `null` (no limits) outside of the vertical scroll mode without
    * spreads, where a page is the only one in its row, centred in the viewer.
-   * @returns {Object|null}
+   * @returns {object | null}
    */
   #getZoomPreviewLimits() {
     if (
@@ -4182,9 +4301,9 @@ class PDFViewer {
    * centred), and they jumped there as the gesture ended. It's approximate by
    * as much as the page borders, the gaps between the pages and the viewer's
    * padding, which a preview scales and a commit doesn't.
-   * @param {Object} preview
+   * @param {object} preview
    * @param {number} k
-   * @param {Object} viewer - `left`, `top`, `width`, `height`.
+   * @param {object} viewer - `left`, `top`, `width`, `height`.
    */
   #limitZoomPreview(preview, k, viewer) {
     const { limits } = preview;
@@ -4219,7 +4338,7 @@ class PDFViewer {
   }
 
   /**
-   * @typedef {Object} CommitScaleOptions
+   * @typedef {object} CommitScaleOptions
    * @property {Array<number>} [origin] - The point to zoom around, in client
    *   coordinates (`[clientX, clientY]`): what is under it (in the preview, if
    *   one is shown) stays there. The default value is the last `origin` given
@@ -4243,7 +4362,6 @@ class PDFViewer {
    * `updateScale()` scrolled to the current location (`scrollIntoView()`
    * walks the `offsetParent`s, forcing the layout of the resized pages) and
    * then shifted that, as if the gaps between the pages were scaled too.
-   *
    * @param {number} [scale] - The default value is the previewed scale if a
    *   preview is shown, else the current scale.
    * @param {CommitScaleOptions} [options]
@@ -4341,7 +4459,7 @@ class PDFViewer {
    * before it, or, with several pages in a row (spreads, wrapped scrolling), on
    * another page of its row or of the row before.
    * @param {Array<number>} origin
-   * @returns {Object|null}
+   * @returns {object | null}
    */
   #getZoomAnchor([x, y]) {
     const views =
@@ -4444,7 +4562,7 @@ class PDFViewer {
    * `#getZoomAnchor()`, before the change) back under the client point it was
    * read at, with one layout read (the resized pages need one anyway) and one
    * scroll.
-   * @param {Object|null} anchor
+   * @param {object | null} anchor
    * @returns {boolean} Whether it scrolled: not without an anchor, in
    *   presentation mode, or if its page isn't shown any more.
    */
@@ -4496,7 +4614,7 @@ class PDFViewer {
    * spot given by `viewportFraction`, and horizontally, to its centre, only if
    * it isn't already within the container's width.
    * @param {HTMLElement} element
-   * @param {Object} [options] - `viewportFraction` and `behavior`, see
+   * @param {object} [options] - `viewportFraction` and `behavior`, see
    *   `#scrollIntoView()`.
    */
   #scrollElementIntoView(element, options) {

@@ -14,11 +14,21 @@
  */
 /* eslint-disable no-var */
 
+import {
+  colorBrowser,
+  TEST_PASSED,
+  TEST_UNEXPECTED_FAIL,
+} from "./color_utils.mjs";
 import { copySubtreeSync, ensureDirSync } from "./testutils.mjs";
+import {
+  COVERAGE_FORMAT_TO_REPORTER,
+  parseCoverageFormats,
+} from "../external/ccov/coverage_format.mjs";
 import {
   downloadManifestFiles,
   verifyManifestFiles,
 } from "./downloadutils.mjs";
+import { execSync } from "child_process";
 import fs from "fs";
 import istanbulCoverage from "istanbul-lib-coverage";
 import istanbulReportGenerator from "istanbul-reports";
@@ -69,7 +79,7 @@ function parseOptions() {
   // Expand `-X=value` short-option forms into `["-X", "value"]` since
   // parseArgs only strips the `=` separator for long options (--foo=bar).
   const args = process.argv.slice(2).flatMap(arg => {
-    const m = arg.match(/^(-[a-zA-Z])=(.*)/s);
+    const m = arg.match(/^(-[a-z])=(.*)/is);
     return m ? [m[1], m[2]] : [arg];
   });
   const { values } = parseArgs({
@@ -87,15 +97,18 @@ function parseOptions() {
       jobs: { type: "string", short: "j", default: "1" },
       manifestFile: { type: "string", default: "test_manifest.json" },
       masterMode: { type: "boolean", short: "m", default: false },
+      noBrowserDownload: { type: "boolean", default: false },
       noChrome: { type: "boolean", default: false },
       noDownload: { type: "boolean", default: false },
       noFirefox: { type: "boolean", default: false },
       noPrompts: { type: "boolean", default: false },
       port: { type: "string", default: "0" },
       reftest: { type: "boolean", default: false },
+      shard: { type: "string", default: "" },
       statsDelay: { type: "string", default: "0" },
       statsFile: { type: "string", default: "" },
       strictVerify: { type: "boolean", default: false },
+      summaryFile: { type: "string", default: "" },
       testfilter: { type: "string", short: "t", multiple: true, default: [] },
       unitTest: { type: "boolean", default: false },
     },
@@ -116,6 +129,7 @@ function parseOptions() {
         "  --jobs, -j          Number of parallel tabs per browser. [1]\n" +
         "  --manifestFile      Path to manifest JSON file. [test_manifest.json]\n" +
         "  --masterMode, -m    Run the script in master mode.\n" +
+        "  --noBrowserDownload Use already installed browsers.\n" +
         "  --noChrome          Skip Chrome when running tests.\n" +
         "  --noDownload        Skip downloading of test PDFs.\n" +
         "  --noFirefox         Skip Firefox when running tests.\n" +
@@ -148,10 +162,22 @@ function parseOptions() {
     );
   }
 
+  let shard = null;
+  if (values.shard) {
+    const match = /^(\d+)\/(\d+)$/.exec(values.shard);
+    const index = match ? parseInt(match[1], 10) : 0;
+    const count = match ? parseInt(match[2], 10) : 0;
+    if (!match || index < 1 || index > count) {
+      throw new Error("--shard must be of the form k/N with 1 <= k <= N.");
+    }
+    shard = { index, count };
+  }
+
   return {
     ...values,
     jobs: parseInt(values.jobs, 10) || 1,
     port: parseInt(values.port, 10) || 0,
+    shard,
     statsDelay: parseInt(values.statsDelay, 10) || 0,
   };
 }
@@ -160,7 +186,10 @@ var refsTmpDir = "tmp";
 var testResultDir = "test_snapshots";
 var refsDir = "ref";
 var eqLog = "eq.log";
-var browserTimeout = 120;
+const browserTimeout = 120;
+const browserCloseTimeout = 15;
+var maxBrowserStartAttempts = 3;
+var maxSessionRestarts = 3;
 
 function monitorBrowserTimeout(session, onTimeout) {
   if (session.timeoutMonitor) {
@@ -230,7 +259,7 @@ async function startRefTest(masterMode, showRefImages) {
     var numFBFFailures = 0;
     var numEqFailures = 0;
     var numEqNoSnapshot = 0;
-    sessions.forEach(function (session) {
+    sessions.forEach(session => {
       numRuns += session.numRuns;
       numErrors += session.numErrors;
       numFBFFailures += session.numFBFFailures;
@@ -260,6 +289,22 @@ async function startRefTest(masterMode, showRefImages) {
 
     if (options.statsFile) {
       fs.writeFileSync(options.statsFile, JSON.stringify(stats, null, 2));
+    }
+    if (options.summaryFile) {
+      fs.writeFileSync(
+        options.summaryFile,
+        JSON.stringify({
+          platform: os.platform(),
+          masterMode,
+          shard: options.shard,
+          numRuns,
+          numErrors,
+          numFBFFailures,
+          numEqFailures,
+          numEqNoSnapshot,
+          runtime,
+        })
+      );
     }
     if (masterMode) {
       if (numEqFailures + numEqNoSnapshot > 0) {
@@ -414,16 +459,88 @@ async function startRefTest(masterMode, showRefImages) {
   checkRefsTmp();
 }
 
-function handleSessionTimeout(session) {
-  if (session.closed) {
+async function handleSessionTimeout(session) {
+  if (session.closed || session.recovering) {
     return;
   }
+  const inflightIds = Object.keys(session.tasks);
+  const suffix = inflightIds.length > 0 ? ` (${inflightIds.join(", ")})` : "";
   console.log(
-    `TEST-UNEXPECTED-FAIL | test failed ${session.name} has not responded in ${browserTimeout}s`
+    `${TEST_UNEXPECTED_FAIL} | test failed ${session.name} has not responded in ${browserTimeout}s${suffix}`
   );
   session.numErrors += session.remaining;
   session.remaining = 0;
+  session.taskResults = {};
+  session.tasks = {};
+
+  monitorBrowserTimeout(session, null);
+  session.recovering = true;
+  try {
+    if (session.page) {
+      try {
+        await session.page.reload({
+          timeout: browserTimeout * 1000,
+          waitUntil: "domcontentloaded",
+        });
+        monitorBrowserTimeout(session, handleSessionTimeout);
+        return;
+      } catch (err) {
+        console.log(
+          `Failed to reload ${session.name} after timeout: ${err.message}`
+        );
+      }
+    }
+    // Continue with the remaining queue in a new browser.
+    if (await restartSession(session)) {
+      return;
+    }
+  } finally {
+    session.recovering = false;
+  }
   closeSession(session.name);
+}
+
+async function startSessionBrowser(session) {
+  const browser = await startBrowser({
+    browserName: session.browserType,
+    startUrl: session.startUrl,
+  });
+  try {
+    const page = (await browser.pages())[0];
+    return { browser, page };
+  } catch (ex) {
+    await killBrowser(browser);
+    throw ex;
+  }
+}
+
+async function restartSession(session) {
+  if (session.restarts >= maxSessionRestarts) {
+    console.log(
+      `Not restarting ${session.name}: it was already restarted ${session.restarts} times.`
+    );
+    return false;
+  }
+  await killBrowser(session.browser);
+  session.browser = undefined;
+  session.page = undefined;
+
+  while (session.restarts < maxSessionRestarts) {
+    session.restarts++;
+    console.log(
+      `Restarting ${session.name} (${session.restarts}/${maxSessionRestarts})...`
+    );
+    try {
+      const { browser, page } = await startSessionBrowser(session);
+      session.browser = browser;
+      session.page = page;
+      monitorBrowserTimeout(session, handleSessionTimeout);
+      return true;
+    } catch (ex) {
+      console.log(`Failed to restart ${session.name}: ${ex.message}`);
+    }
+  }
+  return false;
 }
 
 function getTestManifest() {
@@ -443,6 +560,10 @@ function getTestManifest() {
       console.error("Unrecognized test IDs: " + testFilter.join(" "));
       return undefined;
     }
+  }
+  if (options.shard) {
+    const { index, count } = options.shard;
+    manifest = manifest.filter((_, i) => i % count === index - 1);
   }
   return manifest;
 }
@@ -554,7 +675,7 @@ async function checkEq(task, results, session, masterMode) {
         ) === 0;
       if (!eq) {
         console.log(
-          `TEST-UNEXPECTED-FAIL | ${taskType} ${taskId} | in ${session.name} | rendering of page ${page + 1} != reference rendering`
+          `${TEST_UNEXPECTED_FAIL} | ${taskType} ${taskId} | in ${colorBrowser(session.name)} | rendering of page ${page + 1} != reference rendering`
         );
 
         if (!testDirCreated) {
@@ -601,7 +722,9 @@ async function checkEq(task, results, session, masterMode) {
   if (numEqFailures > 0) {
     session.numEqFailures += numEqFailures;
   } else {
-    console.log(`TEST-PASS | ${taskType} test ${taskId} | in ${session.name}`);
+    console.log(
+      `${TEST_PASSED} | ${taskType} test ${taskId} | in ${colorBrowser(session.name)}`
+    );
   }
 }
 
@@ -629,13 +752,13 @@ function checkFBF(task, results, session, masterMode) {
       //       https://github.com/mozilla/pdf.js/issues/12371
       if (masterMode) {
         console.log(
-          `TEST-SKIPPED | forward-back-forward test ${task.id} | in ${session.name} | page${page + 1}`
+          `TEST-SKIPPED | forward-back-forward test ${task.id} | in ${colorBrowser(session.name)} | page${page + 1}`
         );
         continue;
       }
 
       console.log(
-        `TEST-UNEXPECTED-FAIL | forward-back-forward test ${task.id} | in ${session.name} | first rendering of page ${page + 1} != second`
+        `${TEST_UNEXPECTED_FAIL} | forward-back-forward test ${task.id} | in ${colorBrowser(session.name)} | first rendering of page ${page + 1} != second`
       );
       numFBFFailures++;
     }
@@ -645,7 +768,7 @@ function checkFBF(task, results, session, masterMode) {
     session.numFBFFailures += numFBFFailures;
   } else {
     console.log(
-      `TEST-PASS | forward-back-forward test ${task.id} | in ${session.name}`
+      `${TEST_PASSED} | forward-back-forward test ${task.id} | in ${colorBrowser(session.name)}`
     );
   }
 }
@@ -653,7 +776,9 @@ function checkFBF(task, results, session, masterMode) {
 function checkLoad(task, results, browser) {
   // Load just checks for absence of failure, so if we got here the
   // test has passed
-  console.log(`TEST-PASS | load test ${task.id} | in ${browser}`);
+  console.log(
+    `${TEST_PASSED} | load test ${task.id} | in ${colorBrowser(browser)}`
+  );
 }
 
 async function checkRefTestResults(browser, id, results) {
@@ -662,8 +787,8 @@ async function checkRefTestResults(browser, id, results) {
   var task = session.tasks[id];
   session.numRuns++;
 
-  results.forEach(function (roundResults, round) {
-    roundResults.forEach(function (pageResult, page) {
+  results.forEach((roundResults, round) => {
+    roundResults.forEach((pageResult, page) => {
       if (!pageResult) {
         return; // no results
       }
@@ -681,7 +806,7 @@ async function checkRefTestResults(browser, id, results) {
             "TEST-SKIPPED | PDF was not downloaded " +
               id +
               " | in " +
-              browser +
+              colorBrowser(browser) +
               " | page" +
               (page + 1) +
               " round " +
@@ -694,16 +819,7 @@ async function checkRefTestResults(browser, id, results) {
             session.numErrors++;
           }
           console.log(
-            "TEST-UNEXPECTED-FAIL | test failed " +
-              id +
-              " | in " +
-              browser +
-              " | page" +
-              (page + 1) +
-              " round " +
-              (round + 1) +
-              " | " +
-              pageResult.failure
+            `${TEST_UNEXPECTED_FAIL} | test failed ${id} | in ${colorBrowser(browser)} | page${page + 1} round ${round + 1} | ${pageResult.failure}`
           );
         }
       }
@@ -732,8 +848,8 @@ async function checkRefTestResults(browser, id, results) {
     }
   }
   // Clear snapshot buffers and drop the task entry from the session.
-  results.forEach(function (roundResults) {
-    roundResults.forEach(function (pageResult) {
+  results.forEach(roundResults => {
+    roundResults.forEach(pageResult => {
       if (pageResult) {
         pageResult.snapshot = null;
         pageResult.baselineSnapshot = null;
@@ -764,12 +880,17 @@ async function handleWsBinaryResult(data) {
   const { browser, id, round, page, failure, lastPageNum, numberOfTasks } =
     meta;
   const session = getSession(browser);
+  if (!session || session.closed) {
+    return;
+  }
   monitorBrowserTimeout(session, handleSessionTimeout);
 
   const taskResults = session.taskResults[id];
-  if (!taskResults[round]) {
-    taskResults[round] = [];
+  if (!taskResults) {
+    return;
   }
+  taskResults[round] ||= [];
+
   if (taskResults[round][page - 1]) {
     console.error(
       `Results for ${browser}:${id}:${round}:${page - 1} were already submitted`
@@ -820,7 +941,7 @@ function onAllSessionsClosedAfterTests(name) {
     stopServer();
     var numRuns = 0,
       numErrors = 0;
-    sessions.forEach(function (session) {
+    sessions.forEach(session => {
       numRuns += session.numRuns;
       numErrors += session.numErrors;
     });
@@ -831,6 +952,16 @@ function onAllSessionsClosedAfterTests(name) {
     } else if (numErrors > 0) {
       console.log("OHNOES!  Some " + name + " tests failed!");
       console.log("  " + numErrors + " of " + numRuns + " failed");
+      console.log("Here are the failing tests:");
+      for (const session of sessions) {
+        for (const { description, error } of session.failures ?? []) {
+          let line = `  - in ${colorBrowser(session.name)} | ${description}`;
+          if (error) {
+            line += ` | ${error.replaceAll(/\s+/g, " ").trim()}`;
+          }
+          console.log(line);
+        }
+      }
     } else {
       console.log("All " + name + " tests passed.");
     }
@@ -850,6 +981,7 @@ async function startUnitTest(testUrl, name) {
     initializeSession: session => {
       session.numRuns = 0;
       session.numErrors = 0;
+      session.failures = [];
     },
   });
 }
@@ -864,15 +996,18 @@ async function startIntegrationTest() {
     initializeSession: session => {
       session.numRuns = 0;
       session.numErrors = 0;
+      session.failures = [];
     },
   });
   global.integrationBaseUrl = `http://${host}:${server.port}/build/generic/web/viewer.html`;
   global.integrationSessions = sessions;
 
-  const results = { runs: 0, failures: 0 };
+  const results = { runs: 0, failures: 0, failureList: [] };
   await runTests(results);
   sessions[0].numRuns = results.runs;
   sessions[0].numErrors = results.failures;
+  sessions[0].failures = results.failureList;
+  sessions[0].coverage = globalThis.__coverage__;
   await Promise.all(sessions.map(session => closeSession(session.name)));
 }
 
@@ -916,10 +1051,20 @@ function unitTestPostHandler(parsedUrl, req, res) {
     }
     var session = getSession(data.browser);
     session.numRuns++;
+    let status = data.status;
+    if (status === "TEST-UNEXPECTED-FAIL") {
+      status = TEST_UNEXPECTED_FAIL;
+    } else if (status === "TEST-PASS") {
+      status = TEST_PASSED;
+    }
     var message =
-      data.status + " | " + data.description + " | in " + session.name;
+      status + " | " + data.description + " | in " + colorBrowser(session.name);
     if (data.status === "TEST-UNEXPECTED-FAIL") {
       session.numErrors++;
+      session.failures.push({
+        description: data.description,
+        error: data.error,
+      });
     }
     if (data.error) {
       message += " | " + data.error;
@@ -942,34 +1087,26 @@ async function startBrowser({
     dumpio: true,
     defaultViewport: null,
     ignoreDefaultArgs: ["--disable-extensions"],
-    // The timeout for individual protocol (BiDi) calls should always be lower
-    // than the Jasmine timeout. This way protocol errors are always raised in
-    // the context of the tests that actually triggered them and don't leak
-    // through to other tests (causing unrelated failures or tracebacks). The
-    // timeout is set to 75% of the Jasmine timeout to catch operation errors
-    // later in the test run and because if a single operation takes that long
-    // it can't possibly succeed anymore.
-    protocolTimeout: 0.75 * /* jasmine.DEFAULT_TIMEOUT_INTERVAL = */ 30000,
+    // Firefox's `session.new` launch command uses this timeout.
+    protocolTimeout: browserTimeout * 1000,
   };
 
-  if (!tempDir) {
-    tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "pdfjs-"));
-  }
+  tempDir ||= fs.mkdtempSync(path.join(os.tmpdir(), "pdfjs-"));
   const printFile = path.join(tempDir, "print.pdf");
 
   if (browserName === "chrome") {
-    // Slow down protocol calls by the given number of milliseconds. In Chrome
-    // protocol calls are faster than in Firefox and thus trigger in quicker
-    // succession. This can cause intermittent failures because new protocol
-    // calls can run before events triggered by the previous protocol calls had
-    // a chance to be processed (essentially causing events to get lost). This
-    // value gives Chrome a more similar execution speed as Firefox.
-    options.slowMo = 5;
-
-    // avoid crash
-    options.args = ["--no-sandbox", "--disable-setuid-sandbox"];
-    // silent printing in a pdf
-    options.args.push("--kiosk-printing");
+    options.args = [
+      // Avoid crashing because no sandbox is shipped by default and we only run
+      // our own trusted content in the scope of the tests (for more information
+      // see https://pptr.dev/troubleshooting#setting-up-chrome-linux-sandbox).
+      "--no-sandbox",
+      "--disable-setuid-sandbox",
+      // Print PDFs silently (without print preview or user interaction).
+      "--kiosk-printing",
+      // Disable hardware acceleration (fixes rendering issues, see #15168 and
+      // #21272, and environments like GitHub Actions don't expose GPUs anyway).
+      "--disable-gpu",
+    ];
   }
 
   if (browserName === "firefox") {
@@ -988,21 +1125,37 @@ async function startBrowser({
       // Save file in output
       "browser.download.folderList": 2,
       "browser.download.dir": tempDir,
-      // Print silently in a pdf
+      // Print PDFs silently (without print preview or user interaction).
       "print.always_print_silent": true,
       print_printer: "PDF",
       "print.printer_PDF.print_to_file": true,
       "print.printer_PDF.print_to_filename": printFile,
-      // Disable gpu acceleration
+      // Disable hardware acceleration (fixes rendering issues, see #15168 and
+      // #21272, and environments like GitHub Actions don't expose GPUs anyway).
       "gfx.canvas.accelerated": false,
+      // Disable WebGPU (prevents log spam on Windows, and environments like
+      // GitHub Actions don't expose GPUs anyway).
+      "dom.webgpu.enabled": false,
+      // Override system rendering parameters when Windows ClearType is enabled.
+      // Level 0 selects grayscale instead of subpixel antialiasing; mode 5
+      // selects natural symmetric rendering (antialiasing in both directions).
+      "gfx.font_rendering.cleartype_params.rendering_mode": 5,
+      "gfx.font_rendering.cleartype_params.cleartype_level": 0,
+      "gfx.font_rendering.cleartype_params.enhanced_contrast": 100,
+      "gfx.font_rendering.cleartype_params.gamma": 2200,
+      "gfx.font_rendering.cleartype_params.pixel_structure": 1,
       // It's helpful to see where the caret is.
       "accessibility.browsewithcaret": true,
       // Disable the newtabpage stuff.
       "browser.newtabpage.enabled": false,
       // Disable network connections to Contile.
       "browser.topsites.contile.enabled": false,
-      // Disable logging for remote settings.
+      // Disable logging for remote settings and the messaging system.
       "services.settings.loglevel": "off",
+      "messaging-system.log": "off",
+      // Disable Nimbus rollouts and studies.
+      "nimbus.rollouts.enabled": false,
+      "app.shield.optoutstudies.enabled": false,
       // Disable AI/ML functionality.
       "browser.ai.control.default": "blocked",
       "privacy.baselineFingerprintingProtection": false,
@@ -1010,6 +1163,9 @@ async function startBrowser({
       // file that Firefox keeps locked briefly after shutdown, causing EBUSY
       // errors in Puppeteer's profile cleanup on Windows.
       "privacy.bounceTrackingProtection.mode": 0,
+      // Keep fullscreen inside the browser window: on Linux, Xvfb has no
+      // window manager and fullscreen requests are denied (bug 2078254).
+      "full-screen-api.ignore-widgets": true,
       ...extraPrefsFirefox,
     };
   }
@@ -1017,20 +1173,57 @@ async function startBrowser({
   const browser = await puppeteer.launch(options);
 
   if (startUrl) {
-    const pages = await browser.pages();
-    const page = pages[0];
-    await page.goto(startUrl, { timeout: 0, waitUntil: "domcontentloaded" });
+    try {
+      const pages = await browser.pages();
+      const page = pages[0];
+      await page.goto(startUrl, {
+        timeout: browserTimeout * 1000,
+        waitUntil: "domcontentloaded",
+      });
+    } catch (ex) {
+      await killBrowser(browser);
+      throw ex;
+    }
   }
 
   return browser;
 }
 
-async function startBrowsers({ baseUrl, initializeSession, numSessions = 1 }) {
-  // Remove old browser revisions from Puppeteer's cache. Updating Puppeteer can
-  // cause new browser revisions to be downloaded, so trimming the cache will
-  // prevent the disk from filling up over time.
-  await puppeteer.trimCache();
+// Kill the browser process if browser.close() does not stop it.
+async function killBrowser(browser) {
+  if (!browser) {
+    return;
+  }
+  const browserProcess = browser.process();
+  let timeoutId;
+  try {
+    await Promise.race([
+      browser.close(),
+      new Promise((_, reject) => {
+        timeoutId = setTimeout(
+          () =>
+            reject(
+              new Error(`browser didn't close within ${browserCloseTimeout}s`)
+            ),
+          browserCloseTimeout * 1000
+        );
+      }),
+    ]);
+  } catch (ex) {
+    console.log(`Unable to close the browser: ${ex.message}`);
+  } finally {
+    clearTimeout(timeoutId);
+  }
+  if (browserProcess?.exitCode === null && browserProcess.signalCode === null) {
+    try {
+      browserProcess.kill("SIGKILL");
+    } catch {
+      // Best effort.
+    }
+  }
+}
 
+async function startBrowsers({ baseUrl, initializeSession, numSessions = 1 }) {
   const browserNames = ["firefox", "chrome"];
   if (options.noChrome) {
     browserNames.splice(1, 1);
@@ -1038,6 +1231,21 @@ async function startBrowsers({ baseUrl, initializeSession, numSessions = 1 }) {
   if (options.noFirefox) {
     browserNames.splice(0, 1);
   }
+
+  if (!options.noBrowserDownload) {
+    for (const browserName of browserNames) {
+      const version = browserName === "firefox" ? "nightly" : "stable";
+      execSync(`npx puppeteer browsers install ${browserName}@${version}`, {
+        stdio: "inherit",
+      });
+    }
+
+    // Remove old browser revisions after installing new ones.
+    await puppeteer.trimCache();
+  }
+
+  // Register all sessions before any of them can finish.
+  const newSessions = [];
   for (const browserName of browserNames) {
     for (let i = 0; i < numSessions; i++) {
       // When running multiple sessions per browser, append an index suffix to
@@ -1045,25 +1253,6 @@ async function startBrowsers({ baseUrl, initializeSession, numSessions = 1 }) {
       // name for backward compatibility.
       const sessionName =
         numSessions === 1 ? browserName : `${browserName}-${i}`;
-
-      // The session must be pushed first and augmented with the browser once
-      // it's initialized. The reason for this is that browser initialization
-      // takes more time when the browser is not found locally yet and we don't
-      // want `onAllSessionsClosed` to trigger if one of the browsers is done
-      // and the other one is still initializing, since that would mean that
-      // once the browser is initialized the server would have stopped already.
-      // Pushing the session first ensures that `onAllSessionsClosed` will
-      // only trigger once all browsers are initialized and done.
-      const session = {
-        name: sessionName,
-        browserType: browserName,
-        sessionIndex: i,
-        sessionCount: numSessions,
-        browser: undefined,
-        page: undefined,
-        closed: false,
-      };
-      sessions.push(session);
 
       let startUrl = "";
       if (baseUrl) {
@@ -1073,17 +1262,50 @@ async function startBrowsers({ baseUrl, initializeSession, numSessions = 1 }) {
           `&delay=${options.statsDelay}&masterMode=${options.masterMode}` +
           `&coveragePerTest=${global.coveragePerTest || false}`;
       }
-      await startBrowser({ browserName, startUrl })
-        .then(async function (browser) {
-          session.browser = browser;
-          const pages = await browser.pages();
-          session.page = pages[0];
-          initializeSession(session);
-        })
-        .catch(function (ex) {
-          console.log(`Error while starting ${browserName}: ${ex.message}`);
-          closeSession(sessionName);
-        });
+      const session = {
+        name: sessionName,
+        browserType: browserName,
+        sessionIndex: i,
+        sessionCount: numSessions,
+        startUrl,
+        browser: undefined,
+        page: undefined,
+        closed: false,
+        restarts: 0,
+      };
+      sessions.push(session);
+      newSessions.push(session);
+    }
+  }
+
+  for (const session of newSessions) {
+    let startedBrowser;
+    for (let attempt = 1; attempt <= maxBrowserStartAttempts; attempt++) {
+      try {
+        startedBrowser = await startSessionBrowser(session);
+        break;
+      } catch (ex) {
+        console.log(
+          `Error while starting ${session.name} ` +
+            `(attempt ${attempt}/${maxBrowserStartAttempts}): ${ex.message}`
+        );
+      }
+    }
+    if (!startedBrowser) {
+      initializeSession(session);
+      monitorBrowserTimeout(session, null);
+      session.numErrors = 1;
+      closeSession(session.name);
+      continue;
+    }
+    try {
+      session.browser = startedBrowser.browser;
+      session.page = startedBrowser.page;
+      initializeSession(session);
+    } catch (ex) {
+      console.log(`Error while initializing ${session.name}: ${ex.message}`);
+      session.numErrors = 1;
+      closeSession(session.name);
     }
   }
 }
@@ -1105,30 +1327,6 @@ function stopServer() {
 
 function getSession(browser) {
   return sessions.find(session => session.name === browser);
-}
-
-const COVERAGE_FORMAT_TO_REPORTER = {
-  info: "lcovonly",
-  html: "html",
-  json: "json",
-  text: "text",
-  cobertura: "cobertura",
-  clover: "clover",
-};
-
-function parseCoverageFormats(str) {
-  const formats = new Set();
-  for (const fmt of str.split(",")) {
-    const name = fmt.trim();
-    if (name && COVERAGE_FORMAT_TO_REPORTER[name]) {
-      formats.add(name);
-    } else if (name) {
-      console.warn(
-        `### Unknown coverage format "${name}", valid values: ${Object.keys(COVERAGE_FORMAT_TO_REPORTER).join(", ")}`
-      );
-    }
-  }
-  return formats.size > 0 ? formats : new Set(["info"]);
 }
 
 function accumulatePerTestCoverage(testId, counts) {
@@ -1269,7 +1467,7 @@ async function closeSession(browser) {
         }
       }
 
-      await session.browser.close();
+      await killBrowser(session.browser);
     }
     session.closed = true;
     const allClosed = sessions.every(s => s.closed);
@@ -1353,6 +1551,7 @@ async function main() {
     // because the teardown logic of the tests did not get a chance to run.
     console.error(e);
     await Promise.all(sessions.map(session => closeSession(session.name)));
+    process.exit(1);
   }
 }
 
@@ -1371,4 +1570,4 @@ const perTestFileIndex = new Map();
 
 main();
 
-export { startBrowser };
+export { browserCloseTimeout, browserTimeout, killBrowser, startBrowser };

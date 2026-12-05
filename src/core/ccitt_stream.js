@@ -13,10 +13,10 @@
  * limitations under the License.
  */
 
-import { shadow, unreachable } from "../shared/util.js";
 import { DecodeStream } from "./decode_stream.js";
 import { Dict } from "./primitives.js";
 import { JBig2CCITTFaxImage } from "./jbig2_ccittFax.js";
+import { shadow } from "../shared/util.js";
 
 class CCITTFaxStream extends DecodeStream {
   constructor(str, maybeLength, params) {
@@ -46,10 +46,6 @@ class CCITTFaxStream extends DecodeStream {
     return shadow(this, "bytes", this.stream.getBytes(this.maybeLength));
   }
 
-  readBlock() {
-    unreachable("CCITTFaxStream.readBlock");
-  }
-
   get isImageStream() {
     return true;
   }
@@ -62,13 +58,11 @@ class CCITTFaxStream extends DecodeStream {
     if (this.eof) {
       return this.buffer;
     }
-    if (!bytes) {
-      bytes = this.stream.isAsync
-        ? (await this.stream.asyncGetBytes()) || this.bytes
-        : this.bytes;
-    }
+    bytes ??= this.stream.isAsync
+      ? (await this.stream.asyncGetBytes()) || this.bytes
+      : this.bytes;
 
-    this.buffer = await JBig2CCITTFaxImage.decode(
+    this.buffer = await JBig2CCITTFaxImage.instance.decode(
       bytes,
       this.dict.get("W", "Width"),
       this.dict.get("H", "Height"),

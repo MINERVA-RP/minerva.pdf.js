@@ -38,7 +38,6 @@ class TextAccessibilityManager {
   /**
    * Compare the positions of two elements, it must correspond to
    * the visual ordering.
-   *
    * @param {HTMLElement} e1
    * @param {HTMLElement} e2
    * @returns {number}
@@ -54,7 +53,6 @@ class TextAccessibilityManager {
 
   /**
    * [minerva] The body of #compareElementPositions, on already-read rects.
-   *
    * @param {DOMRect} rect1
    * @param {DOMRect} rect2
    * @returns {number}
@@ -164,7 +162,7 @@ class TextAccessibilityManager {
     }
 
     const children = this.#textChildren;
-    if (!children || children.length === 0) {
+    if (!children?.length) {
       return;
     }
 
@@ -228,7 +226,7 @@ class TextAccessibilityManager {
     }
 
     const children = this.#textChildren;
-    if (!children || children.length === 0) {
+    if (!children?.length) {
       return null;
     }
     this.#ensureSorted(); // [minerva]
@@ -250,7 +248,10 @@ class TextAccessibilityManager {
 
   /**
    * Move a div in the DOM in order to respect the visual order.
+   * @param {HTMLElement} container
    * @param {HTMLDivElement} element
+   * @param {HTMLElement} contentElement
+   * @param {boolean} isRemovable
    * @returns {string|null} The id in the struct tree if any.
    */
   moveElementInDOM(container, element, contentElement, isRemovable) {

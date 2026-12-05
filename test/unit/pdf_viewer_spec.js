@@ -157,8 +157,8 @@ describe("PDFViewer", function () {
         const view = iterator.next().value;
         buffer.push(view);
       }
-      expect(buffer.has(viewsMap.get(1))).toEqual(true);
-      expect(buffer.has(viewsMap.get(2))).toEqual(false);
+      expect(buffer.has(viewsMap.get(1))).toBeTrue();
+      expect(buffer.has(viewsMap.get(2))).toBeFalse();
     });
 
     // [minerva] The semantics `PDFViewer.releaseRenderingResources` relies on:

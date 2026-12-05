@@ -21,7 +21,7 @@ import {
 } from "./draw_ops_view.js";
 import { OPS, TextLayer } from "pdfjs-lib";
 import { CanvasContextDetailsView } from "./canvas_context_details_view.js";
-import { DOMCanvasFactory } from "pdfjs/display/canvas_factory.js";
+import { DOMCanvasFactory } from "pdfjs/display/dom_canvas_factory.js";
 import { FontView } from "./font_view.js";
 import { SplitView } from "./split_view.js";
 
@@ -242,9 +242,7 @@ class PageView {
       _isTextExecOp: i => TEXT_EXEC_OP_IDS.has(this.#currentOpList?.fnArray[i]),
       // Returns the total number of ops in the current op list.
       _opCount: () => this.#currentOpList?.fnArray.length ?? 0,
-      create() {
-        return globalThis.StepperManager._active;
-      },
+      create: () => globalThis.StepperManager._active,
     };
 
     // Keep --dpr in sync so CSS can scale temp canvases correctly.

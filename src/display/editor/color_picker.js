@@ -19,8 +19,9 @@ import {
   shadow,
   Util,
 } from "../../shared/util.js";
-import { getRGBA, noContextMenu } from "../display_utils.js";
+import { getRGBA } from "../display_utils.js";
 import { KeyboardManager } from "./tools.js";
+import { noContextMenu } from "../dom_utils.js";
 
 /**
  * ColorPicker class provides a color picker for the annotation editor.
@@ -55,21 +56,12 @@ class ColorPicker {
       this,
       "_keyboardManager",
       new KeyboardManager([
-        [
-          ["Escape", "mac+Escape"],
-          ColorPicker.prototype._hideDropdownFromKeyboard,
-        ],
-        [[" ", "mac+ "], ColorPicker.prototype._colorSelectFromKeyboard],
-        [
-          ["ArrowDown", "ArrowRight", "mac+ArrowDown", "mac+ArrowRight"],
-          ColorPicker.prototype._moveToNext,
-        ],
-        [
-          ["ArrowUp", "ArrowLeft", "mac+ArrowUp", "mac+ArrowLeft"],
-          ColorPicker.prototype._moveToPrevious,
-        ],
-        [["Home", "mac+Home"], ColorPicker.prototype._moveToBeginning],
-        [["End", "mac+End"], ColorPicker.prototype._moveToEnd],
+        [["Escape"], ColorPicker.prototype._hideDropdownFromKeyboard],
+        [["Space"], ColorPicker.prototype._colorSelectFromKeyboard],
+        [["ArrowDown", "ArrowRight"], ColorPicker.prototype._moveToNext],
+        [["ArrowUp", "ArrowLeft"], ColorPicker.prototype._moveToPrevious],
+        [["Home"], ColorPicker.prototype._moveToBeginning],
+        [["End"], ColorPicker.prototype._moveToEnd],
       ])
     );
   }
@@ -167,7 +159,7 @@ class ColorPicker {
       type: AnnotationEditorParamsType.HIGHLIGHT_COLOR,
       value: color,
     });
-    this.updateColor(color);
+    this.update(color);
   }
 
   _colorSelectFromKeyboard(event) {
@@ -288,7 +280,7 @@ class ColorPicker {
     });
   }
 
-  updateColor(color) {
+  update(color) {
     if (this.#buttonSwatch) {
       this.#buttonSwatch.style.backgroundColor = color;
     }

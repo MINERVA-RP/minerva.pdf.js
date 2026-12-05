@@ -22,6 +22,8 @@
   overflow: clip;
   opacity: 1;
   line-height: 1;
+  letter-spacing: normal;
+  word-spacing: normal;
   text-size-adjust: none;
   forced-color-adjust: none;
   transform-origin: 0 0;
@@ -38,6 +40,7 @@
     white-space: pre;
     cursor: text;
     transform-origin: 0% 0%;
+    user-select: text;
   }
 
   /* We multiply the font size by --min-font-size, and then scale the text
@@ -122,7 +125,7 @@
     /* stylelint-enable declaration-block-no-duplicate-properties */
     /* [minerva] Overridden by the variable fill below (non-MOZCENTRAL). */
     /* stylelint-disable-next-line declaration-block-no-duplicate-properties */
-    background: color-mix(in srgb, AccentColor, transparent 75%);
+    background: color-mix(in srgb, AccentColor, transparent 50%);
     /* [minerva] AccentColor can resolve to transparent in WKWebView, so a
        drag-select paints nothing. Let the embedder pick the fill, falling back
        to the blue above. Set the variable on an ancestor, never on .textLayer,
@@ -131,6 +134,14 @@
     /*#if !MOZCENTRAL*/
     background: var(--text-layer-selection-bg, rgba(0 0 255 / 0.25));
     /*#endif*/
+    color: transparent;
+  }
+
+  &.selectionRendering {
+    ::selection {
+      background: transparent;
+      color: transparent;
+    }
   }
 
   /* Avoids https://github.com/mozilla/pdf.js/issues/13840 in Chrome */
