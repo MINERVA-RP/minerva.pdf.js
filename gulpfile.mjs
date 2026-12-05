@@ -1004,9 +1004,10 @@ gulp.task("release-brotli", async function (done) {
 function createBuildNumber(done) {
   console.log("\n### Getting extension build number");
 
-  // [minerva] This vendored copy has no upstream Git history (and `git log`
-  // here would describe the host repository instead), so the app's build
-  // script (scripts/build-pdfjs.mjs) pins the upstream version and commit.
+  // [minerva] Minerva's build passes the version and commit of the upstream
+  // release this branch is based on (minerva-upstream.json): counting commits
+  // since `baseVersion` would count this branch's own commits too, and a
+  // shallow clone has no history to count.
   if (process.env.PDFJS_VERSION) {
     const version = process.env.PDFJS_VERSION;
     console.log("Pinned version: " + version);
