@@ -1,8 +1,8 @@
-# The `minerva` branch
+# The `main` branch
 
 This branch is [mozilla/pdf.js](https://github.com/mozilla/pdf.js) plus the changes Minerva needs to embed pdf.js's viewer components (`PDFViewer`, `PDFPageView`, the text and annotation layers) in a desktop and mobile app. The app runs in WebKit (WKWebView on macOS and iOS, WebKitGTK on Linux), WebView2 on Windows and Android System WebView, so many of the changes fix pdf.js on those engines. The others add options and hooks for an embedder. Upstream's own viewer (`gulp server`) keeps working.
 
-`master` mirrors upstream. The changes live on `minerva`.
+`master` mirrors upstream. The changes live on `main`.
 
 ## Upstream base
 
@@ -15,7 +15,7 @@ Every change carries a `[minerva]` comment saying why, and each commit message d
 ```bash
 base=$(node -p 'require("./minerva-upstream.json").commit')
 git diff --stat "$base" -- . ':!MINERVA.md' ':!minerva-upstream.json'   # the whole patch
-git log --no-merges "$base"..minerva                                    # change by change
+git log --no-merges "$base"..main                                       # change by change
 git grep -n '\[minerva\]'                                                # every marked hunk
 ```
 
@@ -43,7 +43,7 @@ Without `PDFJS_VERSION`, `createBuildNumber()` counts commits as upstream does, 
 
 ## Merging upstream
 
-Merge, never rebase, and never force-push `minerva`. The app records commits of this branch, so they must stay reachable.
+Merge, never rebase, and never force-push `main`. The app records commits of this branch, so they must stay reachable.
 
 ```bash
 git fetch --no-tags https://github.com/mozilla/pdf.js.git tag v6.5.438
