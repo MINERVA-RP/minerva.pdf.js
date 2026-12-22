@@ -356,7 +356,19 @@ class TextLayerBuilder {
 
     div.addEventListener(
       "mousedown",
-      () => {
+      event => {
+        // [minerva] A double or triple click on the layer's empty space (the
+        // layer itself, or .endOfContent while selecting) selects nothing.
+        // WebKit resolves a point there to the layer's first text position,
+        // so it selected the page's first word, or its first paragraph, far
+        // from the click.
+        if (
+          event.detail > 1 &&
+          (event.target === div || event.target === end)
+        ) {
+          event.preventDefault();
+          return;
+        }
         div.classList.add("selecting");
       },
       opts
