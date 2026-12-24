@@ -13,9 +13,9 @@
  * limitations under the License.
  */
 
-// [minerva] Local spec: the `preRender` window of `getHighestPriority`, and the
+// [minerva] Local spec: the `preRender` window of `getHighestPriority`, the
 // page-cache contract that `PDFViewer` (`#getBufferSize`, `#getIdsToKeep`)
-// keeps with it.
+// keeps with it, and `pause`.
 
 import { PDFPageViewBuffer } from "../../web/pdf_viewer.js";
 import { PDFRenderingQueue } from "../../web/pdf_rendering_queue.js";
@@ -71,6 +71,34 @@ describe("PDFRenderingQueue", function () {
     }
     return order;
   }
+
+  describe("pause", function () {
+    it("stops the view being rendered until it's rendered again", function () {
+      const queue = new PDFRenderingQueue();
+      const [view] = createViews(1);
+      let resumeCount = 0;
+      view.draw = () => {
+        view.renderingState = RenderingStates.RUNNING;
+        return new Promise(() => {});
+      };
+      view.resume = () => {
+        resumeCount++;
+        view.renderingState = RenderingStates.RUNNING;
+      };
+
+      expect(queue.renderView(view)).toBeTrue();
+      expect(queue.isHighestPriority(view)).toBeTrue();
+
+      queue.pause();
+      expect(queue.isHighestPriority(view)).toBeFalse();
+      // What the view does at its next step.
+      view.renderingState = RenderingStates.PAUSED;
+
+      expect(queue.renderView(view)).toBeTrue();
+      expect(queue.isHighestPriority(view)).toBeTrue();
+      expect(resumeCount).toEqual(1);
+    });
+  });
 
   describe("getHighestPriority", function () {
     it("renders the stock page(s) ahead without a `preRender` window", function () {

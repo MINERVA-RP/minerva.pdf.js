@@ -97,6 +97,15 @@ class PDFRenderingQueue {
   }
 
   /**
+   * [minerva] Makes the view being rendered, if any, stop at its next step: it
+   * goes to `RenderingStates.PAUSED`, keeping what it has drawn, and carries on
+   * from there once `renderView()` picks it again.
+   */
+  pause() {
+    this.#highestPriorityPage = null;
+  }
+
+  /**
    * @param {object} currentlyVisiblePages
    */
   renderHighestPriority(currentlyVisiblePages) {

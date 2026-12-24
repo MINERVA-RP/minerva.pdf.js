@@ -522,6 +522,9 @@ class PDFViewer {
   // the next `update()`.
   #renderingReleased = false;
 
+  // [minerva] See `renderingPaused`.
+  #renderingPaused = false;
+
   // [minerva] See the `prerenderPages`, `pageCacheSize` and
   // `lazyPageInitThreshold` options.
   #prerenderPages = null;
@@ -2833,7 +2836,12 @@ class PDFViewer {
   forceRendering(currentlyVisiblePages) {
     // [minerva] Nothing new starts rendering while a scale preview is shown
     // (see `previewScale()`), as it'd be at the scale being replaced.
-    if (this.#destroyed || this.#renderingReleased || this.#zoomPreview) {
+    if (
+      this.#destroyed ||
+      this.#renderingReleased ||
+      this.#renderingPaused ||
+      this.#zoomPreview
+    ) {
       return false;
     }
     const visiblePages = currentlyVisiblePages || this._getVisiblePages();
@@ -2875,7 +2883,12 @@ class PDFViewer {
         // [minerva] Don't draw a view that was released while its page loaded
         // (document replaced, viewer destroyed or resources released): it'd
         // get a canvas and text layer that nothing would ever release again.
-        if (pdfDocument !== this.pdfDocument || this.#renderingReleased) {
+        // Nor one whose viewer was paused meanwhile, see `renderingPaused`.
+        if (
+          pdfDocument !== this.pdfDocument ||
+          this.#renderingReleased ||
+          this.#renderingPaused
+        ) {
           return;
         }
         this.renderingQueue.renderView(pageView);
@@ -3578,6 +3591,36 @@ class PDFViewer {
     this.#buffer.resize(this.#getBufferSize(visible));
     this.#renderingReleased = true;
     return cached - kept;
+  }
+
+  /**
+   * [minerva] Whether rendering is paused, for a viewer that nobody can see but
+   * whose container keeps its layout (`visibility: hidden`,
+   * `content-visibility: hidden`), so that its pages still count as visible.
+   * While it is, no page starts rendering, whatever calls `update()`, and the
+   * one being rendered stops at its next step. Everything already rendered is
+   * kept (see `releaseRenderingResources()` to let go of it), and the viewer
+   * otherwise works as usual. Setting it to `false` runs `update()`, which
+   * carries on with the interrupted page and then with the others.
+   * @type {boolean}
+   */
+  get renderingPaused() {
+    return this.#renderingPaused;
+  }
+
+  set renderingPaused(paused) {
+    if (this.#renderingPaused === paused) {
+      return;
+    }
+    this.#renderingPaused = paused;
+    if (this.#destroyed) {
+      return;
+    }
+    if (paused) {
+      this.renderingQueue.pause();
+    } else {
+      this.update();
+    }
   }
 
   /**
